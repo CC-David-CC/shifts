@@ -194,30 +194,6 @@ describe('createSnapshotStore', () => {
   });
 });
 
-describe('the Puter adapter', () => {
-  it('refuses a name that would reach outside the snapshot folder', async () => {
-    const calls = [];
-    const puter = {
-      fs: {
-        readdir: async () => [],
-        read: async (p) => {
-          calls.push(p);
-          return '{}';
-        },
-        write: async (p) => calls.push(p),
-        delete: async (p) => calls.push(p),
-      },
-    };
-    const { createPuterSnapshotFS } = await import('../src/core/snapshots.js');
-    const fs = createPuterSnapshotFS(puter);
-    await fs.read('snapshot-2026-08-20T09-00-00-000Z-daily.json');
-    expect(calls[0]).toBe('shifts-snapshots/snapshot-2026-08-20T09-00-00-000Z-daily.json');
-    await expect(fs.read('../../secrets.json')).rejects.toThrow(/Invalid snapshot name/);
-    await expect(fs.remove('nested/path.json')).rejects.toThrow(/Invalid snapshot name/);
-    expect(calls).toHaveLength(1);
-  });
-});
-
 describe('restore points around destructive actions', () => {
   let store;
   let snapshots;

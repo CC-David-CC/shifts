@@ -1,43 +1,4 @@
-/**
- * Storage adapters. The store persists each collection as a JSON document
- * under a namespaced key. Two adapters share the same interface:
- *
- *   load(collection)        -> Promise<any | null>
- *   save(collection, data)  -> Promise<void>
- *   remove(collection)      -> Promise<void>
- *
- * `createPuterBackend` is backed by the Puter.js cloud key-value store
- * (https://docs.puter.com) and is used in production. `createMemoryBackend`
- * is used for tests.
- */
-
-const NS = 'shifts.v1';
-
-export function createPuterBackend(puterInstance) {
-  const kv = () => {
-    const p = puterInstance ?? globalThis.puter;
-    if (!p?.kv) throw new Error('Puter.js is not available');
-    return p.kv;
-  };
-
-  return {
-    async load(collection) {
-      const raw = await kv().get(`${NS}:${collection}`);
-      if (raw === null || raw === undefined) return null;
-      try {
-        return typeof raw === 'string' ? JSON.parse(raw) : raw;
-      } catch {
-        return null;
-      }
-    },
-    async save(collection, data) {
-      await kv().set(`${NS}:${collection}`, JSON.stringify(data));
-    },
-    async remove(collection) {
-      await kv().del(`${NS}:${collection}`);
-    },
-  };
-}
+/** Temporary storage for the schedule open in the browser. */
 
 /**
  * Wraps a backend with the offline mirror and write queue:

@@ -19,7 +19,6 @@
 import { buildBackup, backupCounts, validateBackup } from './backup.js';
 import { isoDate, isoToday } from '../lib/time.js';
 
-export const SNAPSHOT_DIR = 'shifts-snapshots';
 export const SNAPSHOT_LIMIT = 10;
 const INDEX_FILE = 'index.json';
 
@@ -212,75 +211,4 @@ export function watchForDailySnapshot(store, snapshots, { today = isoToday, onli
       await snapshots.save(store.state, 'daily');
     })().catch((err) => console.error('Daily restore point failed', err));
   });
-}
-
-/**
- * Snapshot storage backed by Puter's filesystem, which the share
- * feature already depends on. Missing folders read as empty rather than
- * as an error: the first snapshot creates the folder on the way in.
- */
-export function createPuterSnapshotFS(puterInstance) {
-  const fs = () => {
-    const p = puterInstance ?? globalThis.puter;
-    if (!p?.fs) throw new Error('Puter storage is not available.');
-    return p.fs;
-  };
-  /**
-   * Names come from an index file, which is data rather than code: a
-   * name carrying a slash or a parent reference would reach outside the
-   * snapshot folder, so only plain file names are ever joined onto it.
-   */
-  const path = (name) => {
-    if (!/^[A-Za-z0-9._-]+$/.test(String(name)) || name === '.' || name === '..') {
-      throw new Error('Invalid snapshot name.');
-    }
-    return `${SNAPSHOT_DIR}/${name}`;
-  };
-
-  return {
-    async list() {
-      try {
-        const items = await fs().readdir(SNAPSHOT_DIR);
-        return (items ?? []).map((item) => item?.name ?? String(item)).filter(Boolean);
-      } catch {
-        return [];
-      }
-    },
-    async read(name) {
-      const blob = await fs().read(path(name));
-      if (typeof blob === 'string') return blob;
-      if (blob && typeof blob.text === 'function') return blob.text();
-      throw new Error('Unreadable snapshot file.');
-    },
-    async write(name, text) {
-      await fs().write(path(name), text, { createMissingParents: true, overwrite: true });
-    },
-    async remove(name) {
-      await fs().delete(path(name));
-    },
-  };
-}
-
-/** In-memory snapshot storage, for tests. */
-export function createMemorySnapshotFS(initial = {}) {
-  const files = new Map(Object.entries(initial));
-  return {
-    async list() {
-      return [...files.keys()];
-    },
-    async read(name) {
-      if (!files.has(name)) throw new Error(`No such file: ${name}`);
-      return files.get(name);
-    },
-    async write(name, text) {
-      files.set(name, text);
-    },
-    async remove(name) {
-      files.delete(name);
-    },
-    /** Test helper. */
-    peek() {
-      return [...files.keys()];
-    },
-  };
 }
