@@ -212,3 +212,27 @@ export function watchForDailySnapshot(store, snapshots, { today = isoToday, onli
     })().catch((err) => console.error('Daily restore point failed', err));
   });
 }
+
+/** In-memory snapshot storage, for tests. */
+export function createMemorySnapshotFS(initial = {}) {
+  const files = new Map(Object.entries(initial));
+  return {
+    async list() {
+      return [...files.keys()];
+    },
+    async read(name) {
+      if (!files.has(name)) throw new Error(`No such file: ${name}`);
+      return files.get(name);
+    },
+    async write(name, text) {
+      files.set(name, text);
+    },
+    async remove(name) {
+      files.delete(name);
+    },
+    /** Test helper. */
+    peek() {
+      return [...files.keys()];
+    },
+  };
+}
