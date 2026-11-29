@@ -48,7 +48,6 @@ import {
 } from '../components.js';
 import { openEmployeeEditor, openShiftEditor } from '../editors.js';
 import { openModal } from '../modal.js';
-import { buildSeedData } from '../../core/seed.js';
 import { toast } from '../toast.js';
 
 /**
@@ -184,32 +183,13 @@ export function renderDashboard(ctx) {
         emptyState({
           iconName: 'users',
           title: 'No team yet',
-          message: 'Add your first employee to start scheduling, or explore with sample data.',
+          message: 'Add your first employee to start scheduling.',
           actions: [
             el(
               'button',
               { class: 'btn btn-primary', onClick: () => openEmployeeEditor(ctx) },
               icon('user-plus', 16),
               'Add employee'
-            ),
-            el(
-              'button',
-              {
-                class: 'btn',
-                onClick: async (e) => {
-                  const button = e.currentTarget;
-                  button.disabled = true;
-                  try {
-                    await store.loadSampleData(buildSeedData());
-                    toast('Sample data loaded. Wipe it anytime from the banner.');
-                  } catch (err) {
-                    button.disabled = false;
-                    toast(err.message, 'error');
-                  }
-                },
-              },
-              icon('sparkles', 15),
-              'Load sample data'
             ),
           ],
         })

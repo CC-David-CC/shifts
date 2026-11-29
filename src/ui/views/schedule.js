@@ -52,7 +52,6 @@ import {
 import { roleByName } from '../roles.js';
 import { openCalendarExportDialog } from '../calendar-export.js';
 import { openCoverageEditor } from '../coverage.js';
-import { openShareDialog } from '../share.js';
 import { confirmDialog } from '../modal.js';
 import { toast } from '../toast.js';
 
@@ -1214,18 +1213,7 @@ export function renderSchedule(ctx) {
               icon('printer', 16)
             )
           : null,
-        view === 'week'
-          ? el(
-              'button',
-              {
-                class: 'btn btn-icon',
-                'aria-label': 'Share schedule',
-                title: 'Share schedule',
-                onClick: () => openShareDialog(ctx, weekStart),
-              },
-              icon('share', 16)
-            )
-          : null,
+
         el(
           'button',
           {

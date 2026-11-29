@@ -1,0 +1,8 @@
+{
+  "id": "shifts",
+  "name": "Shifts",
+  "entry": "index.mjs",
+  "extension": ".shifts",
+  "schema": "shifts/1",
+  "scopedStorage": true
+}

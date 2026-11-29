@@ -62,34 +62,7 @@ function hoursLine(minutes, employee, { showTarget = true } = {}) {
 }
 
 function contactLinks(employee) {
-  const links = [];
-  if (employee.email) {
-    links.push(
-      el(
-        'a',
-        { class: 'btn btn-sm', href: `mailto:${employee.email}` },
-        icon('mail', 15),
-        employee.email
-      )
-    );
-  }
-  if (employee.phone) {
-    links.push(
-      el('a', { class: 'btn btn-sm', href: `tel:${employee.phone}` }, icon('phone', 15), employee.phone),
-      el(
-        'a',
-        {
-          class: 'btn btn-sm',
-          href: `sms:${employee.phone}`,
-          'aria-label': `Text ${employee.name}`,
-          title: `Text ${employee.name}`,
-        },
-        icon('message', 15),
-        'Text'
-      )
-    );
-  }
-  return links;
+  return [employee.email,employee.phone].filter(Boolean).map(text=>el('span',{class:'item-sub'},text));
 }
 
 export function renderEmployeeProfile(ctx, employeeId) {

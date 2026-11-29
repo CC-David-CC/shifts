@@ -5,7 +5,6 @@ import { pendingSwaps } from '../core/swaps.js';
 import { initials, MOBILE_QUERY } from './components.js';
 import { confirmDialog } from './modal.js';
 import { toast } from './toast.js';
-import { openOnboarding } from './onboarding.js';
 import { renderDashboard } from './views/dashboard.js';
 import { renderSchedule } from './views/schedule.js';
 import { renderEmployees } from './views/employees.js';
@@ -338,21 +337,10 @@ export function startApp({ store, user, snapshots, onSignOut }) {
             'div',
             { class: 'user-info' },
             el('div', { class: 'name' }, user?.username ?? 'Account'),
-            el('div', { class: 'meta' }, 'Signed in')
+            el('div', { class: 'meta' }, user.sessionLabel)
           ),
-          themeButton(),
-          el(
-            'button',
-            {
-              class: 'btn btn-ghost btn-icon',
-              'aria-label': 'Sign out',
-              title: 'Sign out',
-              onClick: onSignOut,
-            },
-            icon('log-out', 16)
-          )
-        ),
-        el('div', { class: 'powered' }, 'Powered by ', el('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noreferrer' }, 'Puter'))
+          themeButton()
+        )
       )
     );
   }
@@ -369,12 +357,7 @@ export function startApp({ store, user, snapshots, onSignOut }) {
         { class: 'btn btn-ghost btn-icon', 'aria-label': 'Backup & restore', onClick: () => openDataDialog(ctx) },
         icon('database', 16)
       ),
-      themeButton(),
-      el(
-        'button',
-        { class: 'btn btn-ghost btn-icon', 'aria-label': 'Sign out', onClick: onSignOut },
-        icon('log-out', 16)
-      )
+      themeButton()
     );
   }
 
@@ -383,46 +366,6 @@ export function startApp({ store, user, snapshots, onSignOut }) {
       'nav',
       { class: 'tabbar', 'aria-label': 'Main' },
       el('div', { class: 'tabbar-inner' }, TABBAR_ORDER.map((name) => navButton(name, 'tab-item')))
-    );
-  }
-
-  /* Sample-data banner: always visible while exploring, one-tap wipe. */
-  const sampleBanner = el('div', { style: { display: 'contents' } });
-
-  function renderSampleBanner() {
-    sampleBanner.replaceChildren();
-    if (!store.state.settings.sampleData) return;
-    sampleBanner.appendChild(
-      el(
-        'div',
-        { class: 'sample-banner' },
-        icon('sparkles', 14),
-        el('span', { class: 'grow' }, 'Sample data. Explore freely, nothing here is yours.'),
-        el(
-          'button',
-          {
-            class: 'btn btn-sm',
-            onClick: async () => {
-              const ok = await confirmDialog({
-                title: 'Start fresh?',
-                message: 'All sample data is removed so you can set up your own team from scratch.',
-                confirmLabel: 'Wipe sample data',
-                danger: true,
-              });
-              if (!ok) return;
-              try {
-                await store.wipeSampleData();
-              } catch (err) {
-                console.error(err);
-                toast('Couldn’t wipe the sample data. Check your connection.', 'error');
-                return;
-              }
-              openOnboarding(store);
-            },
-          },
-          'Start fresh'
-        )
-      )
     );
   }
 
@@ -445,7 +388,7 @@ export function startApp({ store, user, snapshots, onSignOut }) {
     'div',
     { class: 'app' },
     sidebar(),
-    el('div', { class: 'main' }, mobileTopbar(), sampleBanner, content),
+    el('div', { class: 'main' }, mobileTopbar(), content),
     tabbar(),
     el(
       'button',
@@ -495,7 +438,7 @@ export function startApp({ store, user, snapshots, onSignOut }) {
     closeThemeMenu?.();
     shell.querySelector('.sidebar').replaceWith(sidebar());
     shell.querySelector('.tabbar').replaceWith(tabbar());
-    renderSampleBanner();
+
 
     // After everything is standing again, so a nav button's replacement
     // exists to hand focus to.
@@ -513,7 +456,7 @@ export function startApp({ store, user, snapshots, onSignOut }) {
     document.title = `${ui.pageTitle ?? VIEWS[route.name].title} · Shifts`;
   }
 
-  store.subscribe(render);
+  const unsubscribe = store.subscribe(render);
   window.addEventListener('hashchange', render);
 
   // Only the mobile breakpoint changes what the views build (the rest of
@@ -521,8 +464,15 @@ export function startApp({ store, user, snapshots, onSignOut }) {
   // Listening for plain resize meant the on-screen keyboard, which fires
   // one as it opens, closed the very time or date picker it was opened
   // for, so watch the breakpoint itself instead.
-  window.matchMedia(MOBILE_QUERY).addEventListener('change', render);
+  const media = window.matchMedia(MOBILE_QUERY);
+  media.addEventListener('change', render);
 
   mount(document.body, shell);
   render();
+  return () => {
+    unsubscribe();
+    media.removeEventListener('change',render);
+    window.removeEventListener('hashchange',render);
+    closeThemeMenu?.();
+  };
 }

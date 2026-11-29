@@ -244,7 +244,7 @@ export function openDataDialog(ctx) {
     );
   }
 
-  renderSnapshots();
+  if (ctx.snapshots) renderSnapshots();
 
   const modal = openModal({
     title: 'Backup & restore',
@@ -252,7 +252,7 @@ export function openDataDialog(ctx) {
       el(
         'p',
         { class: 'share-copy' },
-        'Your data lives in your Puter account. A backup file is a full copy: keep it somewhere safe, move it to another account, or restore it after a mistake.'
+        'Save your schedule through WebOS Files. A backup file is a full copy: keep it somewhere safe, move it to another account, or restore it after a mistake.'
       ),
       el('p', { class: 'export-preview' }, `Right now: ${describeBackup(store.state)}.`),
       el(
