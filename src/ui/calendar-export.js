@@ -5,7 +5,7 @@
 import { el } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { downloadTextFile } from '../lib/download.js';
-import { addDays, isoToday, startOfWeek } from '../lib/time.js';
+import { addDays, startOfWeek } from '../lib/time.js';
 import { buildScheduleICS } from '../core/ics.js';
 import { employeeSelect, field, showFormError } from './components.js';
 import { openModal } from './modal.js';
@@ -14,7 +14,7 @@ import { toast } from './toast.js';
 /** `employeeId` preselects one person, for the export on their profile. */
 export function openCalendarExportDialog(ctx, { employeeId = '' } = {}) {
   const { store } = ctx;
-  const today = isoToday();
+  const today = store.today();
   const week = startOfWeek(today);
 
   const fromInput = el('input', { class: 'input', type: 'date', value: week });
@@ -44,6 +44,7 @@ export function openCalendarExportDialog(ctx, { employeeId = '' } = {}) {
       from: fromInput.value,
       to: toInput.value,
       employeeId: whoSelect.value || null,
+      timeZone: store.timeZone(),
     };
   }
 
@@ -60,11 +61,14 @@ export function openCalendarExportDialog(ctx, { employeeId = '' } = {}) {
       preview.textContent = 'Pick a valid date range.';
       return;
     }
-    const { count } = buildScheduleICS(store.state, currentOptions());
-    preview.textContent =
-      count === 0
+    try {
+      const { count } = buildScheduleICS(store.state, currentOptions());
+      preview.textContent = count === 0
         ? 'No assigned shifts in this range.'
-        : `${count} shift${count === 1 ? '' : 's'} become calendar events. Re-importing a newer export updates them instead of duplicating.`;
+        : `${count} shift${count === 1 ? '' : 's'} become calendar events. Re-importing updates existing events.`;
+    } catch (error) {
+      preview.textContent = error.message;
+    }
   }
 
   for (const input of [fromInput, toInput, whoSelect]) {
@@ -111,14 +115,15 @@ export function openCalendarExportDialog(ctx, { employeeId = '' } = {}) {
               showFormError(errorBox, 'Pick a valid date range.');
               return;
             }
-            const { ics, count } = buildScheduleICS(store.state, options);
-            if (count === 0) {
-              showFormError(errorBox, 'There are no assigned shifts in this range.');
-              return;
+            try {
+              const { ics, count } = buildScheduleICS(store.state, options);
+              if (count === 0) throw new Error('There are no assigned shifts in this range.');
+              downloadTextFile(`shifts-${options.from}_${options.to}.ics`, ics, 'text/calendar');
+              toast('Calendar file downloaded');
+              modal.close();
+            } catch (error) {
+              showFormError(errorBox, error.message);
             }
-            downloadTextFile(`shifts-${options.from}_${options.to}.ics`, ics, 'text/calendar');
-            toast('Calendar file downloaded');
-            modal.close();
           },
         },
         icon('download', 15),

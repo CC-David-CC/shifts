@@ -4,7 +4,7 @@
  * adapter, and notifies subscribers after every change.
  */
 import { uid } from '../lib/id.js';
-import { addDays, dayOfWeek, isValidDate, isValidTime, isoToday, startOfWeek, weekDates } from '../lib/time.js';
+import { addDays, dayOfWeek, isValidDate, isValidTime, isoToday, nowTime, startOfWeek, weekDates } from '../lib/time.js';
 import { validateBackup } from './backup.js';
 import { defaultAvailability, findConflicts, validateShift } from './scheduling.js';
 import { applySwap, createSwapRequest, resolveSwap, SWAP_STATUS } from './swaps.js';
@@ -64,7 +64,8 @@ function deriveRoles(state) {
 
 export function createStore(
   backend,
-  { now = () => new Date().toISOString(), today = isoToday, beforeReplace = null } = {}
+  { now = () => new Date().toISOString(), today = isoToday, timeOfDay = nowTime, timeZone = () => undefined,
+    beforeReplace = null } = {}
 ) {
   const state = {
     employees: [],
@@ -232,6 +233,9 @@ export function createStore(
 
   return {
     state,
+    today,
+    timeOfDay,
+    timeZone,
 
     subscribe(fn) {
       listeners.add(fn);

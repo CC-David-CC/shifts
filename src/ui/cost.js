@@ -68,7 +68,7 @@ export function openCostSettings(ctx) {
   const currencySelect = el(
     'select',
     { class: 'select', 'aria-label': 'Currency for all rates' },
-    CURRENCIES.map((code) =>
+    [...new Set([...CURRENCIES, settings.currency ?? 'USD'])].map((code) =>
       el(
         'option',
         { value: code, selected: code === (settings.currency ?? 'USD') },

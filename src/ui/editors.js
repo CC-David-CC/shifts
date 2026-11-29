@@ -34,7 +34,6 @@ import {
   formatHours,
   formatTimeRange,
   isOvernight,
-  isoToday,
   startOfWeek,
 } from '../lib/time.js';
 
@@ -68,7 +67,7 @@ export function openShiftEditor(ctx, { shift = null, defaults = {} } = {}) {
   const editing = Boolean(shift);
 
   const values = {
-    date: shift?.date ?? defaults.date ?? isoToday(),
+    date: shift?.date ?? defaults.date ?? store.today(),
     start: shift?.start ?? defaults.start ?? '09:00',
     end: shift?.end ?? defaults.end ?? '17:00',
     role: shift?.role ?? defaults.role ?? '',
@@ -577,7 +576,7 @@ export function openEmployeeEditor(ctx, { employee = null } = {}) {
   const currencySelect = el(
     'select',
     { class: 'select', 'aria-label': 'Currency for all rates' },
-    CURRENCIES.map((code) =>
+    [...new Set([...CURRENCIES, savedCurrency])].map((code) =>
       el(
         'option',
         { value: code, selected: code === savedCurrency },
@@ -703,7 +702,7 @@ export function openEmployeeEditor(ctx, { employee = null } = {}) {
 export function openSwapEditor(ctx, { shift = null } = {}) {
   const { store } = ctx;
   const state = store.state;
-  const today = isoToday();
+  const today = store.today();
 
   const pendingShiftIds = new Set(
     state.swaps.filter((s) => s.status === 'pending').map((s) => s.shiftId)

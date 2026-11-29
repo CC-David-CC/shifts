@@ -1,6 +1,6 @@
 import { el } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
-import { formatHours, isoToday, startOfWeek, dayShort } from '../../lib/time.js';
+import { formatHours, startOfWeek, dayShort } from '../../lib/time.js';
 import { weeklyMinutes } from '../../core/scheduling.js';
 import { avatar, emptyState, isMobileViewport } from '../components.js';
 import { openEmployeeEditor } from '../editors.js';
@@ -26,7 +26,7 @@ export function renderEmployees(ctx) {
   const state = store.state;
   // #/team/<id> is the same route with a person on it.
   if (ui.teamEmployee) return renderEmployeeProfile(ctx, ui.teamEmployee);
-  const week = startOfWeek(isoToday());
+  const week = startOfWeek(store.today());
   const isMobile = isMobileViewport();
 
   const active = state.employees.filter((e) => e.active);

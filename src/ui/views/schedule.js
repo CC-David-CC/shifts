@@ -10,7 +10,6 @@ import {
   formatTime,
   formatTimeRange,
   isOvernight,
-  isoToday,
   monthShort,
   parseISO,
   startOfMonth,
@@ -907,7 +906,7 @@ function dayView(ctx, weekStart, today) {
 export function renderSchedule(ctx) {
   const { store, ui } = ctx;
   const state = store.state;
-  const today = isoToday();
+  const today = store.today();
   const weekStart = ui.scheduleWeekStart ?? startOfWeek(today);
   ui.scheduleWeekStart = weekStart;
   const view = ui.scheduleView === 'month' ? 'month' : 'week';

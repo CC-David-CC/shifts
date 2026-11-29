@@ -1,6 +1,6 @@
 import { el } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
-import { dayName, formatDate, isValidTime, isoToday } from '../../lib/time.js';
+import { dayName, formatDate, isValidTime } from '../../lib/time.js';
 import { defaultAvailability } from '../../core/scheduling.js';
 import { avatar, emptyState, field, showFormError, switchControl } from '../components.js';
 import { openModal } from '../modal.js';
@@ -11,7 +11,7 @@ const DAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
 
 function openTimeOffEditor(ctx, employee) {
   const { store } = ctx;
-  const today = isoToday();
+  const today = store.today();
   const fromInput = el('input', { class: 'input', type: 'date', value: today });
   const toInput = el('input', { class: 'input', type: 'date', value: today });
   const noteInput = el('input', { class: 'input', type: 'text', placeholder: 'e.g. Vacation, appointment' });
@@ -63,7 +63,7 @@ function openTimeOffEditor(ctx, employee) {
 export function renderAvailability(ctx) {
   const { store, ui } = ctx;
   const state = store.state;
-  const today = isoToday();
+  const today = store.today();
   // Archived people are off the rota, so the picker does not offer them.
   // Archiving keeps their availability and time off all the same (the
   // team list says as much) and their own page still links here, so the

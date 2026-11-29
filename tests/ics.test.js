@@ -137,3 +137,16 @@ describe('buildScheduleICS', () => {
     expect(filtered).not.toContain('UID:s2@shifts.app');
   });
 });
+
+it('converts a location’s overnight event across the daylight-saving transition', () => {
+  const spring = {
+    employees: state.employees,
+    shifts: [{ ...state.shifts[0], date: '2026-03-07', start: '22:00', end: '06:00' }],
+  };
+  const range = { from: '2026-03-07', to: '2026-03-08', timeZone: 'America/Los_Angeles' };
+  const { ics } = buildScheduleICS(spring, range);
+  expect(ics).toContain('DTSTART:20260308T060000Z');
+  expect(ics).toContain('DTEND:20260308T130000Z');
+  spring.shifts[0].end = '02:30';
+  expect(() => buildScheduleICS(spring, range)).toThrow(/does not exist/);
+});

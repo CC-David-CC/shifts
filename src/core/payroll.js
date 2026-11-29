@@ -5,12 +5,7 @@
 import { startOfWeek } from '../lib/time.js';
 import { shiftNetMinutes } from './shift-time.js';
 
-/** Currencies offered in the picker; formatting accepts any ISO code. */
-export const CURRENCIES = [
-  'USD', 'EUR', 'GBP', 'JPY', 'CAD', 'AUD', 'NZD', 'CHF', 'SEK', 'NOK',
-  'DKK', 'PLN', 'CZK', 'INR', 'BRL', 'MXN', 'ZAR', 'AED', 'SGD', 'HKD',
-  'KRW', 'TRY',
-];
+export const CURRENCIES = Intl.supportedValuesOf('currency');
 
 /** 1234.5 -> "$1,234.50" (or the closest the runtime can manage). */
 export function formatMoney(amount, currency = 'USD') {

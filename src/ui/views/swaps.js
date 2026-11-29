@@ -1,6 +1,6 @@
 import { el } from '../../lib/dom.js';
 import { icon } from '../../lib/icons.js';
-import { formatDate, formatTimeRange, isoToday } from '../../lib/time.js';
+import { formatDate, formatTimeRange } from '../../lib/time.js';
 import { evaluateSwap, pendingSwaps, SWAP_STATUS } from '../../core/swaps.js';
 import { avatar, emptyState, swapStatusBadge } from '../components.js';
 import { openSwapEditor } from '../editors.js';
@@ -33,7 +33,7 @@ export function renderSwaps(ctx) {
    * The last case has nowhere to point: every shift that could be given
    * away is already out for review, which the list on screen shows.
    */
-  const today = isoToday();
+  const today = store.today();
   const pendingShiftIds = new Set(pending.map((s) => s.shiftId));
   const upcomingAssigned = state.shifts.filter((s) => s.assigneeId && s.date >= today);
   const blocker =

@@ -16,7 +16,6 @@ import {
   formatHours,
   formatMonth,
   formatTimeRange,
-  isoToday,
   relativeDayLabel,
   startOfMonth,
   startOfWeek,
@@ -101,7 +100,7 @@ export function renderEmployeeProfile(ctx, employeeId) {
   // the list they came from (see render() in app.js).
   ui.pageTitle = employee.name;
 
-  const today = isoToday();
+  const today = store.today();
   const weekStart = startOfWeek(today);
   const monthStart = startOfMonth(today);
   const monthEnd = addDays(addMonths(monthStart, 1), -1);

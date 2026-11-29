@@ -11,7 +11,6 @@ import {
   formatDate,
   formatHours,
   isoDate,
-  isoToday,
   parseISO,
   startOfMonth,
   startOfWeek,
@@ -130,7 +129,7 @@ function section(title, node, { onExport = null, note = null } = {}) {
 export function renderReports(ctx) {
   const { store, ui } = ctx;
   const state = store.state;
-  const today = isoToday();
+  const today = store.today();
   const currency = state.settings.currency ?? 'USD';
 
   const range = ui.reportRange ?? {

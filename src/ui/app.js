@@ -246,7 +246,7 @@ function parseRoute() {
   return { name: VIEWS[name] ? name : 'dashboard', param: param || null };
 }
 
-export function startApp({ store, user, snapshots, onSignOut }) {
+export function startApp({ store, user, snapshots, onSignOut, locationTools }) {
   const ui = {};
   syncThemeColor(getTheme());
 
@@ -388,7 +388,7 @@ export function startApp({ store, user, snapshots, onSignOut }) {
     'div',
     { class: 'app' },
     sidebar(),
-    el('div', { class: 'main' }, mobileTopbar(), content),
+    el('div', { class: 'main' }, mobileTopbar(), locationTools, content),
     tabbar(),
     el(
       'button',

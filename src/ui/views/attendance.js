@@ -9,8 +9,6 @@ import {
   formatTimeRange,
   isOvernight,
   isoDate,
-  isoToday,
-  nowTime,
   parseISO,
   relativeDayLabel,
   startOfWeek,
@@ -34,7 +32,7 @@ import { toast, undoToast } from '../toast.js';
 
 function openExportDialog(ctx) {
   const { store } = ctx;
-  const today = isoToday();
+  const today = store.today();
   const monthStart = `${today.slice(0, 8)}01`;
   const endOfMonth = (() => {
     const d = parseISO(today);
@@ -198,7 +196,7 @@ const STATUS_OPTIONS = [
 export function renderAttendance(ctx) {
   const { store, ui } = ctx;
   const state = store.state;
-  const today = isoToday();
+  const today = store.today();
   const date = ui.attendanceDate ?? today;
   ui.attendanceDate = date;
 
@@ -256,7 +254,7 @@ export function renderAttendance(ctx) {
    * still there for corrections and for filling in yesterday.
    */
   async function clock(shift, direction) {
-    const at = nowTime();
+    const at = store.timeOfDay();
     const existing = state.attendance[shift.id];
     const record =
       direction === 'in'
@@ -325,7 +323,7 @@ export function renderAttendance(ctx) {
       { class: 'live-pill', title: `Clocked in at ${formatTime(record.clockIn)}` },
       el('span', { class: 'live-dot' }),
       'On now · ',
-      liveText(() => formatElapsed(elapsedMinutes(record.clockIn, nowTime()) ?? 0))
+      liveText(() => formatElapsed(elapsedMinutes(record.clockIn, store.timeOfDay()) ?? 0))
     );
   }
 

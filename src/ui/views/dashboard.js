@@ -8,8 +8,6 @@ import {
   formatHours,
   formatTime,
   formatTimeRange,
-  isoToday,
-  nowTime,
   relativeDayLabel,
   startOfWeek,
   weekDates,
@@ -131,7 +129,7 @@ function clockButton(ctx, shift, record) {
   const out = isInProgress(record);
 
   async function stamp() {
-    const at = nowTime();
+    const at = store.timeOfDay();
     const next = out
       ? clockOutRecord(record, at)
       : clockInRecord(shift, record, at, store.state.settings.graceMinutes ?? 0);
@@ -156,8 +154,8 @@ function clockButton(ctx, shift, record) {
   );
 }
 
-function greeting(now = new Date()) {
-  const h = now.getHours();
+function greeting(time) {
+  const h = Number(time.slice(0, 2));
   if (h < 12) return 'Good morning';
   if (h < 18) return 'Good afternoon';
   return 'Good evening';
@@ -166,7 +164,7 @@ function greeting(now = new Date()) {
 export function renderDashboard(ctx) {
   const { store } = ctx;
   const state = store.state;
-  const today = isoToday();
+  const today = store.today();
 
   if (state.employees.length === 0 && state.shifts.length === 0) {
     return el(
@@ -236,7 +234,7 @@ export function renderDashboard(ctx) {
     el(
       'div',
       { class: 'view-header' },
-      el('div', {}, el('h1', {}, `${greeting()}`), el('p', { class: 'subtitle' }, formatDateLong(today))),
+      el('div', {}, el('h1', {}, `${greeting(store.timeOfDay())}`), el('p', { class: 'subtitle' }, formatDateLong(today))),
       el(
         'div',
         { class: 'view-actions' },
@@ -355,7 +353,7 @@ export function renderDashboard(ctx) {
                         { class: 'live-pill' },
                         el('span', { class: 'live-dot' }),
                         'On now · ',
-                        liveText(() => formatElapsed(elapsedMinutes(record.clockIn, nowTime()) ?? 0))
+                        liveText(() => formatElapsed(elapsedMinutes(record.clockIn, store.timeOfDay()) ?? 0))
                       )
                     : null
                 )

@@ -1,4 +1,7 @@
 import { validPublications } from './publication.js';
+import { validateShift } from './scheduling.js';
+import { isValidAttendanceStatus } from './attendance.js';
+import { isValidTime } from '../lib/time.js';
 
 /**
  * Full-dataset backup: serializes every collection plus settings into a
@@ -9,6 +12,8 @@ import { validPublications } from './publication.js';
 export const BACKUP_SCHEMA_VERSION = 1;
 
 const isPlainObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const recordId = (v) => isPlainObject(v) && typeof v.id === 'string' && Boolean(v.id);
+const distinctRecords = (list) => list.every(recordId) && new Set(list.map(({ id }) => id)).size === list.length;
 
 /** The complete dataset as a plain object ready for JSON.stringify. */
 export function buildBackup(state, { exportedAt = new Date().toISOString() } = {}) {
@@ -56,27 +61,33 @@ export function validateBackup(data) {
   if (data.settings?.publications !== undefined && !validPublications(data.settings.publications)) {
     errors.push('The published schedule history is invalid.');
   }
+  const currency = data.settings?.currency;
+  if (currency !== undefined && (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency))) {
+    errors.push('The schedule currency is invalid.');
+  }
   if (errors.length > 0) return errors;
 
   // Spot-check record shape so a truncated or hand-edited file fails here
   // instead of leaving the app with half-usable data.
-  if (data.employees.some((e) => !isPlainObject(e) || typeof e.id !== 'string' || typeof e.name !== 'string')) {
+  if (!distinctRecords(data.employees) || data.employees.some((e) =>
+    typeof e.name !== 'string' || !e.name.trim() ||
+    (e.hourlyRate != null && (!Number.isFinite(e.hourlyRate) || e.hourlyRate < 0)))) {
     errors.push('An employee record is malformed.');
   }
-  if (
-    data.shifts.some(
-      (s) =>
-        !isPlainObject(s) ||
-        typeof s.id !== 'string' ||
-        typeof s.date !== 'string' ||
-        typeof s.start !== 'string' ||
-        typeof s.end !== 'string'
-    )
-  ) {
+  if (!distinctRecords(data.shifts) || data.shifts.some((shift) =>
+    validateShift(shift, { allowUnlabelled: true }).length ||
+    (shift.assigneeId != null && typeof shift.assigneeId !== 'string'))) {
     errors.push('A shift record is malformed.');
   }
-  if (data.swaps.some((s) => !isPlainObject(s) || typeof s.id !== 'string')) {
+  if (!distinctRecords(data.swaps) || data.swaps.some((swap) =>
+    !isPlainObject(swap.shiftSnapshot) || typeof swap.shiftSnapshot.date !== 'string')) {
     errors.push('A swap record is malformed.');
+  }
+  const shiftIds = new Set(data.shifts.filter(recordId).map(({ id }) => id));
+  if (Object.entries(data.attendance).some(([id, record]) =>
+    !shiftIds.has(id) || !isPlainObject(record) || !isValidAttendanceStatus(record.status) ||
+    [record.clockIn, record.clockOut].some((time) => time != null && time !== '' && !isValidTime(time)))) {
+    errors.push('An attendance record is malformed or refers to a missing shift.');
   }
   return errors;
 }

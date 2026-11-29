@@ -8,7 +8,7 @@
 import { el, mount } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { downloadTextFile } from '../lib/download.js';
-import { isoDate, isoToday, relativeDayLabel } from '../lib/time.js';
+import { isoDate, relativeDayLabel } from '../lib/time.js';
 import { buildBackup, describeBackup, describeCounts, validateBackup } from '../core/backup.js';
 import { describeReason } from '../core/snapshots.js';
 import { openModal, confirmDialog } from './modal.js';
@@ -28,7 +28,7 @@ export function openDataDialog(ctx) {
     errorBox.replaceChildren();
     const backup = buildBackup(store.state);
     downloadTextFile(
-      `shifts-backup-${isoToday()}.json`,
+      `shifts-backup-${store.today()}.json`,
       JSON.stringify(backup, null, 2),
       'application/json'
     );
@@ -44,14 +44,18 @@ export function openDataDialog(ctx) {
       showError('That file is not valid JSON.');
       return;
     }
+    if (data?.location || data?.locations) {
+      showError('Open the complete project from My files. This dialog restores a backup for the current schedule.');
+      return;
+    }
     const errors = validateBackup(data);
     if (errors.length > 0) {
       showError(errors[0]);
       return;
     }
     const ok = await confirmDialog({
-      title: 'Replace all data?',
-      message: `The file contains ${describeBackup(data)}. Importing replaces everything currently in Shifts with the file’s contents.`,
+      title: 'Replace this schedule?',
+      message: `The file contains ${describeBackup(data)}. Importing replaces the current schedule with the file’s contents.`,
       confirmLabel: 'Replace my data',
       danger: true,
     });
@@ -252,7 +256,7 @@ export function openDataDialog(ctx) {
       el(
         'p',
         { class: 'share-copy' },
-        'Save your schedule through WebOS Files. A backup file is a full copy: keep it somewhere safe, move it to another account, or restore it after a mistake.'
+        'Save the complete project in My files. The JSON backup below copies the current schedule.'
       ),
       el('p', { class: 'export-preview' }, `Right now: ${describeBackup(store.state)}.`),
       el(
@@ -296,7 +300,7 @@ export function openDataDialog(ctx) {
         'div',
         { class: 'form-note' },
         icon('warning', 15),
-        'A backup restore replaces everything currently in the app with the file’s contents. This is not the CSV import above, which only adds. You’ll see what the file holds before anything changes.'
+        'Restoring a JSON backup replaces the current schedule with the file’s contents. CSV import adds rows. Both show a preview before changes are applied.'
       ),
       el(
         'button',
