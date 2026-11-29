@@ -15,7 +15,7 @@ window.mountJsonProject({app:'shifts',version:1,async prepare(doc,identity) {
   return {
     activate(changed) {
       history.replaceState(null,'',location.pathname+location.search);
-      disposeView=startApp({store,user:{username:identity.displayName,sessionLabel:identity.kind==='guest'?'Guest session':'Signed in'}});
+      disposeView=startApp({store,user:{username:identity.displayName,sessionLabel:identity.kind==='anonymous'?'Guest session':'Signed in'}});
       unsubscribe=store.subscribe(changed);
     },
     snapshot:()=>buildBackup(store.state),
