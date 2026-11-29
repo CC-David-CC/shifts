@@ -1,3 +1,5 @@
+import { validPublications } from './publication.js';
+
 /**
  * Full-dataset backup: serializes every collection plus settings into a
  * single JSON document, and validates such documents before an import
@@ -50,6 +52,9 @@ export function validateBackup(data) {
   }
   if (data.settings !== undefined && !isPlainObject(data.settings)) {
     errors.push('The settings block is invalid.');
+  }
+  if (data.settings?.publications !== undefined && !validPublications(data.settings.publications)) {
+    errors.push('The published schedule history is invalid.');
   }
   if (errors.length > 0) return errors;
 

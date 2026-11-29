@@ -50,7 +50,7 @@ export function timeOffOn(availability, iso) {
 }
 
 /** Returns a list of human-readable problems; empty means the shift is valid. */
-export function validateShift(shift) {
+export function validateShift(shift, { allowUnlabelled = false } = {}) {
   const errors = [];
   if (!isValidDate(shift.date ?? '')) errors.push('A valid date is required.');
   if (!isValidTime(shift.start ?? '')) errors.push('A valid start time is required.');
@@ -58,7 +58,9 @@ export function validateShift(shift) {
   if (errors.length === 0 && durationMinutes(shift.start, shift.end) === null) {
     errors.push('End time must differ from start time.');
   }
-  if (!shift.role || !String(shift.role).trim()) errors.push('A role or label is required.');
+  if (!allowUnlabelled && (!shift.role || !String(shift.role).trim())) {
+    errors.push('A role or label is required.');
+  }
   if (shift.breakMinutes !== undefined && shift.breakMinutes !== null && shift.breakMinutes !== '') {
     const brk = Number(shift.breakMinutes);
     if (!Number.isFinite(brk) || brk < 0) {

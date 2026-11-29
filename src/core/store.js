@@ -6,8 +6,9 @@
 import { uid } from '../lib/id.js';
 import { addDays, dayOfWeek, isValidDate, isValidTime, isoToday, startOfWeek, weekDates } from '../lib/time.js';
 import { validateBackup } from './backup.js';
-import { defaultAvailability, validateShift } from './scheduling.js';
+import { defaultAvailability, findConflicts, validateShift } from './scheduling.js';
 import { applySwap, createSwapRequest, resolveSwap, SWAP_STATUS } from './swaps.js';
+import { isPublicationWeek, publicationMatches, publicationRows } from './publication.js';
 import { isValidAttendanceStatus } from './attendance.js';
 import { EMPTY_RULES } from './rules.js';
 
@@ -18,6 +19,7 @@ const DEFAULT_SETTINGS = {
   onboarded: false,
   sampleData: false,
   coverage: [],
+  publications: [],
   currency: 'USD',
   roles: [],
   // Minutes past the scheduled start that a clock-in still counts as on
@@ -561,6 +563,21 @@ export function createStore(
 
     // ---- Shifts --------------------------------------------------------
 
+    async publishWeek(week, note = '') {
+      if (!isPublicationWeek(week)) throw new Error('Choose a valid week starting Monday.');
+      const rows = publicationRows(state, week);
+      const history = state.settings.publications;
+      const previous = history.findLast((entry) => entry.week === week);
+      const reason = String(note).trim();
+      if (reason.length > 500) throw new Error('The change note can have at most 500 characters.');
+      if (!previous && rows.length === 0) throw new Error('Add a shift before publishing this week.');
+      if (publicationMatches(previous, rows)) throw new Error('This week already matches the last published revision.');
+      if (previous && !reason) throw new Error('Enter a change note before publishing a revision.');
+      const entry = { week, revision: (previous?.revision ?? 0) + 1, publishedAt: now(), reason, rows };
+      await this.updateSettings({ publications: [...history, entry] });
+      return entry;
+    },
+
     async addShift({ date, start, end, role, assigneeId = null, note = '', breakMinutes = 0 }) {
       const shift = {
         id: uid('shf'),
@@ -835,7 +852,7 @@ export function createStore(
 
     async requestSwap({ shiftId, toEmployeeId, reason }) {
       const shift = requireShift(shiftId);
-      requireEmployee(toEmployeeId);
+      requireActiveEmployee(toEmployeeId);
       const duplicate = state.swaps.some(
         (s) => s.shiftId === shiftId && s.status === SWAP_STATUS.PENDING
       );
@@ -857,6 +874,12 @@ export function createStore(
       // hit the rejection: the reassignment would sit in memory, never
       // persisted, until a reload quietly undid it.
       const resolved = resolveSwap(swap, SWAP_STATUS.APPROVED, now());
+      const shift = requireShift(swap.shiftId);
+      requireActiveEmployee(swap.toEmployeeId);
+      if (state.attendance[shift.id]) throw new Error('Remove the existing attendance record before reassigning this shift.');
+      if (findConflicts(shift, state.shifts, swap.toEmployeeId).length > 0) {
+        throw new Error('The receiving employee already has an overlapping shift.');
+      }
       state.shifts = applySwap(swap, state.shifts);
       state.swaps = state.swaps.map((s) => (s.id === id ? resolved : s));
       await persist('shifts', 'swaps');
@@ -1251,6 +1274,7 @@ export function createStore(
         ...state.settings,
         sampleData: true,
         onboarded: true,
+        publications: [],
         ...(dataset.coverage !== undefined ? { coverage: dataset.coverage } : {}),
         ...(dataset.roles !== undefined ? { roles: dataset.roles } : {}),
       };
@@ -1267,7 +1291,7 @@ export function createStore(
       state.availability = {};
       state.swaps = [];
       state.attendance = {};
-      state.settings = { ...state.settings, sampleData: false, coverage: [], roles: [] };
+      state.settings = { ...state.settings, sampleData: false, coverage: [], roles: [], publications: [] };
       await persist(...COLLECTIONS);
       notify();
     },

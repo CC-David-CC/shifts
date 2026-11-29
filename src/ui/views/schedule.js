@@ -54,6 +54,7 @@ import { openCalendarExportDialog } from '../calendar-export.js';
 import { openCoverageEditor } from '../coverage.js';
 import { confirmDialog } from '../modal.js';
 import { toast } from '../toast.js';
+import { openWeekPublications } from '../publication.js';
 
 /** One-line description of a gap, e.g. "1 more Barista (5 PM – 7 PM)". */
 export function describeGap(gap) {
@@ -1150,6 +1151,11 @@ export function renderSchedule(ctx) {
               'Copy last week'
             )
           : null,
+        view === 'week' ? el(
+          'button',
+          { class: 'btn print-hidden', onClick: () => openWeekPublications(ctx, weekStart) },
+          'Published schedules'
+        ) : null,
         // Offered only where there is something to fill, with the reason
         // in the tooltip: a button that can only refuse is worse than a
         // button that says why it is quiet.
