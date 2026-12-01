@@ -10,7 +10,7 @@ from uuid import uuid4
 import psycopg
 
 
-def verify_crew(database, document, *, generated=False):
+def verify_crew(database, document, *, generated=False, catalog=False):
     prefix='webos_qa_shifts_generated' if generated else 'webos_qa_shifts_team_'
     if not database.startswith(prefix):
         raise ValueError('A disposable Shifts team database is required')
@@ -64,15 +64,26 @@ def verify_crew(database, document, *, generated=False):
         def token(rev):
             return f'{rev[0]}.{rev[1]}'
 
-        def save(doc,rev=None):
+        def catalog_row(row):
+            item,_,revision,digest,*rest=row
+            return (item,int(revision.split('.')[1]),digest,*rest)
+
+        def save(doc,rev=None,item=None):
             raw=json.dumps(doc,ensure_ascii=False).encode()
+            if catalog:
+                return catalog_row(sql('SELECT * FROM webos_shifts.save_project(%s,%s,%s,%s)',
+                    (item or (rev[0] if rev else uuid4()),'Crew calendar',token(rev) if rev else None,raw)).fetchone())
             return sql('SELECT * FROM webos_files.accept_file(%s,%s,%s,%s,%s)',
                 (path,rev[2] if rev else None,raw,sha256(raw).hexdigest(),token(rev) if rev else None)).fetchone()
 
         def options(base):
+            if catalog:
+                return one('SELECT webos_shifts.catalog_crew_options(%s,%s,%s)',team,base[0],token(base))
             return one('SELECT webos_shifts.crew_options(%s,%s,%s)',team,path,token(base))
 
         def assign(base,row,who,prior=None):
+            if catalog:
+                return one('SELECT webos_shifts.catalog_assign_crew(%s,%s,%s,%s,%s,%s)',team,base[0],token(base),int(row),who[0] if who else None,prior)
             return one('SELECT webos_shifts.assign_crew(%s,%s,%s,%s,%s,%s)',team,path,token(base),int(row),who[0] if who else None,prior)
 
         def mine():
@@ -83,12 +94,20 @@ def verify_crew(database, document, *, generated=False):
                        team,assignment,token(base),previous,request,status,start,end,note)
 
         def review(report,base,decision='approved',reason='Reviewed against the crew slip'):
+            if catalog:
+                return one('SELECT webos_shifts.catalog_review_report(%s,%s,%s,%s,%s,%s)',team,base[0],token(base),report,decision,reason)
             return one('SELECT webos_shifts.review_report(%s,%s,%s,%s,%s,%s)',team,path,token(base),report,decision,reason)
 
         def current():
+            if catalog:
+                return catalog_row(sql('SELECT * FROM webos_shifts.open_project(%s,NULL)',(base[0],)).fetchone())[:3]
             return sql('SELECT id,ordinal,digest FROM webos_files.file_info(%s)',(path,)).fetchone()
 
         def reopen(base):
+            if catalog:
+                b=sql('SELECT body FROM webos_shifts.open_project(%s,%s)',(base[0],token(base))).fetchone()[0]
+                assert sha256(b).hexdigest()==base[2]
+                return json.loads(b)
             return json.loads(one('SELECT webos_shifts.open_native(%s,%s,%s)',path,*base[:2]))
 
         def withdraw(assignment,report):
@@ -104,6 +123,11 @@ def verify_crew(database, document, *, generated=False):
             for person in (worker,relief):
                 one('SELECT webos_teams.set_worker(%s,%s,true)',team,person[0])
             base=save(expected)
+            if catalog:
+                check('Owner lists the canonical roster ID, revision and digest',
+                    catalog_row(sql('SELECT * FROM webos_shifts.list_projects(NULL)').fetchone())[:3]==base[:3])
+                check('A lost create reply returns the original project revision',save(expected,item=base[0])==base)
+                deny('Wrong app is refused','22023',lambda:save(dict(expected,app='hiring'),base))
             settings=options(base)
             check('Only two enrolled crew members offered',set(w['id'] for w in settings['workers'])=={worker[0],relief[0]})
             us,jp=[next(s for s in settings['shifts'] if s['site']==n) for n in ('Yard','Depot')]
@@ -118,6 +142,10 @@ def verify_crew(database, document, *, generated=False):
             separate=save(expected)
             check('Colliding file, people and schedules remain separate',separate[0]!=base[0] and mine()==[])
             deny('Another business cannot report this attendance','42501',lambda:submit(a,base,None,uuid4()))
+            if catalog:
+                deny('A known roster UUID does not grant open','WF404',lambda:reopen(base))
+                deny('Manager cannot bind a roster from another workspace','WF404',lambda:one(
+                    'SELECT webos_shifts.catalog_crew_options(%s,%s,%s)',other,base[0],token(base)))
         with session(worker):
             [shift]=mine()
             check('Worker projection limited to assigned shift and own reports',
@@ -126,6 +154,9 @@ def verify_crew(database, document, *, generated=False):
             deny('Cannot select unrelated worker shift','42501',lambda:submit(b,base,None,uuid4()))
             deny('Read of underlying roster hours and pay denied','42501',lambda:sql('TABLE webos_shifts.employee'))
             deny('Direct query of all reports denied','42501',lambda:sql('TABLE webos_shifts.crew_report'))
+            if catalog:
+                deny('Assigned worker cannot open the manager roster','WF404',lambda:reopen(base))
+                check('Assigned roster remains out of the worker catalog',not sql('SELECT * FROM webos_shifts.list_projects(NULL)').fetchall())
             deny('Manager approval command denied','42501',lambda:review(uuid4(),base))
             deny('Missing clock out refused','23514',lambda:submit(a,base,None,uuid4(),end=''))
             deny('Equal clock times refused','23514',lambda:submit(a,base,None,uuid4(),end='08:00'))
@@ -151,6 +182,11 @@ def verify_crew(database, document, *, generated=False):
             check('Returned report leaves roster revision unchanged',current()==base[:3])
             updated=deepcopy(expected);updated['employees'][0]['hourlyRate']=26
             fresh=save(updated,base)
+            if catalog:
+                deny('Stale roster open is refused','WF409',lambda:reopen(base))
+                deny('Stale roster save is refused','WF409',lambda:save(expected,base))
+                draft=save(expected)
+                check('Save As preserves both the recovered edition and newer roster',reopen(draft)==expected and reopen(fresh)==updated)
         with session(worker):
             [shift]=mine()
             check('Worker can read return reason without personnel data',
@@ -225,5 +261,7 @@ def verify_crew(database, document, *, generated=False):
                 WHERE (r.subject,r.id,r.ordinal)=(%s,%s,%s)""",(owner[0],*final[:2])).fetchone()
             check('Manager approval generates the exact roster with one changed clock and no serialized copy',
                   revision[:4]==('shifts/1-json-1',None,True,True) and json.loads(revision[4])==final_doc)
+            if catalog:
+                check('App catalog has no Files location',not one('SELECT EXISTS(SELECT FROM webos_files.location WHERE (subject,id)=(%s,%s))',owner[0],base[0]))
         db.rollback()
     return dict(checks=checks)

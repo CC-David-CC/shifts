@@ -4,9 +4,11 @@ The independent source is src/shifts plus the root MIT license from HeyPuter/eve
 
 webos/index.mjs mounts the WebOS binary studio for .shifts. webos/editor.js connects the upstream scheduler, team, attendance, swaps, availability, reporting and CSV tools to its memory backend. The parent's scoped-editor-storage.js supplies mountJsonProject. Apps prepare replacements independently and acknowledge edits through the existing Files revision contract. Shifts stores upstream backup collections and schemaVersion 1 inside its app-identified version 1 document. The upstream validator runs before import. Local schedule printing, calendar exports and manual attendance remain available. Public week publishing and external staff contact are separate service candidates. Time Tracking and payroll reporting are overlap candidates.
 
+Signed-in managers use **Office → Shifts → Open** to find their rosters, **Save** to commit an accepted PostgreSQL revision and **Download** to generate a portable `.shifts` export. Use **Open from My files** for an existing named roster. **Crew attendance** works from either saved roster. An assigned worker can submit a clock report from their own Shifts window.
+
 ## Physical phone replay
 
 1. Sign in, open Office → Shifts, add an employee, then open Schedule and add a shift assigned to that person. Open Coverage and working-time limits, add a weekday requirement for a role, and close the dialog.
-2. Save as a .shifts project in My files. Close the app. In a fresh sign-in open it from Files. Check the assignment and coverage, edit the shift note and save. Reopen and check the note.
-3. Repeat with an occupied Save as filename while an edit is pending. Confirm the occupied file is untouched and the edit can be saved elsewhere.
+2. Use **Save as** to name the roster. Close Shifts. In a fresh sign-in open it from **Shifts → Open**. Check the assignment and coverage, edit the shift note and save. Reopen and check the note.
+3. Open the same roster in a second signed-in window. Save a newer edit from the first window. Check that the stale save in the second window preserves the newer edit and offers a recovery copy.
 4. In Anon add an employee, save and reopen in the same temporary Files. Check a fresh guest tab starts empty.
