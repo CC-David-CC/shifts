@@ -1,0 +1,59 @@
+BEGIN;
+CREATE FUNCTION webos_shifts.admit(who text) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    IF webos_files.active_subject() IS DISTINCT FROM who OR NOT webos_files.preview_available('shifts') THEN
+        RAISE EXCEPTION 'Shifts preview unavailable' USING ERRCODE='42501';
+    END IF;
+END;
+$$;
+CREATE FUNCTION webos_shifts.accept_revision() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE edition bigint;
+BEGIN
+    IF TG_TABLE_NAME='revision' THEN
+        IF NOT EXISTS(SELECT FROM webos_files.location WHERE (subject,id)=(NEW.subject,NEW.id) AND lower(name) LIKE '%.shifts')
+           AND NOT EXISTS(SELECT FROM webos_files.preview_item WHERE (subject,id,app)=(NEW.subject,NEW.id,'shifts'))
+           THEN RETURN NEW; END IF;
+        edition:=NEW.ordinal;
+    ELSE
+        IF (lower(NEW.name) NOT LIKE '%.shifts' AND NOT EXISTS(SELECT FROM webos_files.preview_item
+               WHERE (subject,id,app)=(NEW.subject,NEW.id,'shifts')))
+           OR EXISTS(SELECT FROM webos_files.item WHERE (subject,id)=(NEW.subject,NEW.id) AND directory) THEN RETURN NEW; END IF;
+        SELECT max(ordinal) INTO edition FROM webos_files.revision WHERE (subject,id)=(NEW.subject,NEW.id);
+    END IF;
+    PERFORM webos_shifts.admit(NEW.subject);
+    IF edition IS NULL THEN RETURN NEW; END IF;
+    PERFORM webos_shifts.import_native(NEW.subject,NEW.id,edition);
+    INSERT INTO webos_files.versioned_item VALUES(NEW.subject,NEW.id) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_files.preview_item VALUES(NEW.subject,NEW.id,'shifts') ON CONFLICT DO NOTHING;
+    IF NOT EXISTS(SELECT FROM webos_files.preview_item WHERE (subject,id,app)=(NEW.subject,NEW.id,'shifts')) THEN
+        RAISE EXCEPTION 'File belongs to another application' USING ERRCODE='22023';
+    END IF;
+    RETURN NEW;
+EXCEPTION WHEN data_exception OR integrity_constraint_violation OR no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION 'Invalid Shifts project' USING ERRCODE='22023';
+END;
+$$;
+CREATE TRIGGER shifts_native_revision AFTER INSERT ON webos_files.revision FOR EACH ROW EXECUTE FUNCTION webos_shifts.accept_revision();
+CREATE TRIGGER shifts_native_location AFTER INSERT OR UPDATE OF name,parent ON webos_files.location FOR EACH ROW EXECUTE FUNCTION webos_shifts.accept_revision();
+
+CREATE FUNCTION webos_shifts.open_native(names text[],file_id uuid,wanted bigint) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); s bigint; entry record;
+BEGIN
+    SELECT row_id INTO s FROM webos_shifts.snapshot WHERE (subject,item,ordinal)=(who,file_id,wanted);
+    IF s IS NULL AND lower(names[cardinality(names)]) NOT LIKE '%.shifts' THEN RETURN NULL; END IF;
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO STRICT entry FROM webos_files.file_info(names);
+    IF (entry.id,entry.ordinal) IS DISTINCT FROM (file_id,wanted) THEN
+        RAISE EXCEPTION 'File revision changed' USING ERRCODE='WF409';
+    END IF;
+    IF s IS NULL THEN RAISE EXCEPTION 'Shifts revision has not been imported' USING ERRCODE='22023'; END IF;
+    RETURN webos_shifts.export_native(s)::text;
+END;
+$$;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_shifts FROM PUBLIC;
+GRANT USAGE ON SCHEMA webos_shifts TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_shifts.open_native(text[],uuid,bigint) TO :"files_role";
+COMMIT;

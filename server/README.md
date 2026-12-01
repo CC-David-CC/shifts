@@ -1,0 +1,20 @@
+# Shifts projects in PostgreSQL
+
+WebOS Files authenticates the existing account and commits the native file bytes, the accepted revision and its Shifts facts together. Opening a personal schedule requires the current owner, path, file ID, accepted revision and Shifts enrollment. The Files runtime can call the scoped reader. The underlying tables and full export function are private to the migration owner.
+
+## Keys and independent facts
+
+| Relationship | Candidate keys and reconstruction |
+| --- | --- |
+| Edition and site | Owner, Files ID and revision identify one accepted edition. Site position identifies one site within that edition. A named site also has a unique native ID and case-insensitive name within that edition. Slot zero holds the primary site, including schedules created before sites were named. |
+| Personnel, roster and attendance | An employee ID and a shift ID are each unique within a site edition. Their array positions are alternate keys. The clock entry is keyed by its local shift. Scheduled start and end belong to the shift, while reported clock times and attendance status belong to the clock entry. Payroll estimates use the site's own rates and currency. |
+| Availability | The site and employee determine the availability record. Its seven weekday positions and individually identified periods of leave vary independently. Adding a period of leave creates no additional weekday records. |
+| Coverage and roles | Each coverage requirement has its own ID, ordered days and required headcount. A managed role is an independent site record. Its name is distinct from a historical shift's role label. |
+| Shift swaps | Each request has its own ID, persons, resolution and snapshot of the shift as requested. An active request references local staff and a current shift. The resolved request preserves its original snapshot even after a worker or shift is removed. |
+| Published weeks | Site, week and publication revision identify a published edition. Its rows have unique shift IDs and positions within that publication. The rows retain the names, times and notes originally published. Later assignments and payroll settings cannot change an archived row by joining it to a current employee. |
+
+Ordered collections store their positions. Map entries store their native keys. Record headers preserve optional scalar fields and the presence of empty collections. Rebuilding a saved edition verifies equality with the full imported JSON before Files accepts it. The original archived bytes and digest remain available through Files.
+
+The arborist fixture records four scheduled hours and three hours of attendance. The rate supports a local cost estimate. Authority to approve billable hours or post a payable belongs to separate workflows. This initial server reader covers personal files.
+
+Regenerate the schema with `python3 server/schema/generate.py`. Apply the numbered migrations in order using the existing WebOS migration owner and Files role. The native tests run against a disposable database through the actual non-owner Files role. They cover round trips, rejected imports, current revision checks, a recovered draft, two sites with identical staff IDs and separate account scopes.

@@ -4,6 +4,14 @@
   "version": "1.0.0",
   "type": "module",
   "description": "Plan staff shifts, swaps, and attendance in an editable WebOS schedule.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CC-David-CC/shifts.git"
+  },
+  "homepage": "https://github.com/CC-David-CC/shifts#readme",
+  "bugs": {
+    "url": "https://github.com/CC-David-CC/shifts/issues"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
