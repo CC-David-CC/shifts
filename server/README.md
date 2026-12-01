@@ -1,6 +1,6 @@
 # Shifts projects in PostgreSQL
 
-WebOS Files authenticates the existing account and commits the native file bytes, the accepted revision and its Shifts facts together. Opening a personal schedule requires the current owner, path, file ID, accepted revision and Shifts enrollment. The Files runtime can call the scoped reader. The underlying tables and full export function are private to the migration owner.
+WebOS Files authenticates the existing account and commits the normalized Shifts facts and accepted revision together. Opening a personal schedule requires the current owner, path, file ID, accepted revision and Shifts enrollment. The Files runtime can call the scoped reader. The underlying tables and full export function are private to the migration owner.
 
 ## Keys and independent facts
 
@@ -14,6 +14,8 @@ WebOS Files authenticates the existing account and commits the native file bytes
 | Published weeks | Site, week and publication revision identify a published edition. Its rows have unique shift IDs and positions within that publication. The rows retain the names, times and notes originally published. Later assignments and payroll settings cannot change an archived row by joining it to a current employee. |
 
 Ordered collections store their positions. Map entries store their native keys. Record headers preserve optional scalar fields and the presence of empty collections. Rebuilding a saved edition verifies equality with the full imported JSON before Files accepts it. The original archived bytes and digest remain available through Files.
+
+Migration 004 registers the existing `.shifts` format with the generated Files codec. The manager's own save and approval of an assigned worker's report both use the same native validation and revision check. My files generates new editable editions from the roster facts when opened or downloaded. The separate report and decision records retain the worker's submitted clock times, the manager's decision and its accepted revision.
 
 The arborist fixture records four scheduled hours and three hours of attendance. The rate supports a local cost estimate. Authority to approve billable hours or post a payable belongs to separate workflows. This initial server reader covers personal files.
 

@@ -10,8 +10,9 @@ from uuid import uuid4
 import psycopg
 
 
-def verify_crew(database, document):
-    if not database.startswith('webos_qa_shifts_team_'):
+def verify_crew(database, document, *, generated=False):
+    prefix='webos_qa_shifts_generated' if generated else 'webos_qa_shifts_team_'
+    if not database.startswith(prefix):
         raise ValueError('A disposable Shifts team database is required')
     checks = []
     path = ['Crew.shifts']
@@ -216,5 +217,13 @@ def verify_crew(database, document):
             WHERE r.business=%s ORDER BY d.decided_at""",(team,)).fetchall()
         check('Original authors and manager approvals retained after withdrawal',len(expected_authorship)==5 and
               all(actor==(person if result=='withdrawn' else owner[0]) for result,actor,person in expected_authorship))
+        if generated:
+            revision=sql("""SELECT r.codec,r.opaque_digest,r.digest=encode(sha256(c.bytes),'hex'),
+                     NOT EXISTS(SELECT FROM webos_files.content b WHERE b.digest=r.digest),convert_from(c.bytes,'UTF8')
+                FROM webos_files.revision r CROSS JOIN LATERAL (
+                    SELECT webos_files.revision_bytes(r.subject,r.id,r.ordinal) AS bytes) c
+                WHERE (r.subject,r.id,r.ordinal)=(%s,%s,%s)""",(owner[0],*final[:2])).fetchone()
+            check('Manager approval generates the exact roster with one changed clock and no serialized copy',
+                  revision[:4]==('shifts/1-json-1',None,True,True) and json.loads(revision[4])==final_doc)
         db.rollback()
     return dict(checks=checks)

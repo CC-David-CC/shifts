@@ -45,7 +45,7 @@ def portfolio(base):
     return project
 
 
-def verify(database,documents):
+def verify(database,documents,*,generated=False):
     if not database.startswith('webos_qa_shifts_'):
         raise ValueError('Disposable Shifts database required')
     checks=[]
@@ -159,5 +159,13 @@ def verify(database,documents):
         JOIN webos_shifts.attendance a ON (a.parent,a.member)=(s.row_id,j.native_id) WHERE (b.subject,b.item,b.ordinal)=(%s,%s,%s) ORDER BY s.pos""",key).fetchall()
         check('Independent query gives Pip four planned and three actual hours and a separate Tokyo overnight shift',
               rows==[('Yard','Pip Lane','25','08:00','12:00','08:00','11:00'),('Depot','Ren Aoki','3000','22:00','06:00','22:05','05:55')])
+        if generated:
+            revision=execute("""SELECT r.codec,r.opaque_digest,r.digest=encode(sha256(c.bytes),'hex'),
+                     NOT EXISTS(SELECT FROM webos_files.content b WHERE b.digest=r.digest),convert_from(c.bytes,'UTF8')
+                FROM webos_files.revision r CROSS JOIN LATERAL (
+                    SELECT webos_files.revision_bytes(r.subject,r.id,r.ordinal) AS bytes) c
+                WHERE (r.subject,r.id,r.ordinal)=(%s,%s,%s)""",key).fetchone()
+            check('Generated roster matches the accepted checksum without a serialized copy',
+                  revision[:4]==('shifts/1-json-1',None,True,True) and json.loads(revision[4])==rich)
         db.rollback()
     return dict(checks=checks,siteResults=rows)
