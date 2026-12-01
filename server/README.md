@@ -18,3 +18,11 @@ Ordered collections store their positions. Map entries store their native keys. 
 The arborist fixture records four scheduled hours and three hours of attendance. The rate supports a local cost estimate. Authority to approve billable hours or post a payable belongs to separate workflows. This initial server reader covers personal files.
 
 Regenerate the schema with `python3 server/schema/generate.py`. Apply the numbered migrations in order using the existing WebOS migration owner and Files role. The native tests run against a disposable database through the actual non-owner Files role. They cover round trips, rejected imports, current revision checks, a recovered draft, two sites with identical staff IDs and separate account scopes.
+
+## Crew reporting and manager review
+
+A manager binds a specific saved roster to an existing WebOS business. Each assignment identifies one historical shift row and one immutable worker account. Active grants and current membership control submission and viewing. Changing the site, employee or scheduled hours retires the assignment. Removing a grant, membership or project also retires it. Reusing a local shift ID or later restoring a membership requires a fresh assignment.
+
+Each submitted report is identified by its request UUID and by its position within the assignment. It references the exact shift edition the worker saw and records status, clock times, note and submission time. One decision per report records the decision, actor and time. An approval references the accepted Files edition. Withdrawal and return leave the personal roster at its prior revision. The next report has a new identity and preserves the earlier decision. Manager approval updates only that site's attendance entry and preserves existing notes. A changed clock entry requires review before it can be replaced. Worker's notes and managerial decisions remain in the scoped review history.
+
+Looking up an assignment only returns its scheduled worker, site, hours, role and report history. A worker has no access to the roster's rates, personnel records or other people's assignments through these commands. The manager can see historical decisions after a worker's membership is removed. Payroll approval and billing use the separate Time Tracking workflow.

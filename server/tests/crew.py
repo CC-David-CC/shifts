@@ -1,0 +1,220 @@
+"""Run crew attendance acceptance as separate Files principals on a disposable PostgreSQL clone."""
+from contextlib import contextmanager
+from copy import deepcopy
+from hashlib import sha256
+import json
+import secrets
+import time
+from uuid import uuid4
+
+import psycopg
+
+
+def verify_crew(database, document):
+    if not database.startswith('webos_qa_shifts_team_'):
+        raise ValueError('A disposable Shifts team database is required')
+    checks = []
+    path = ['Crew.shifts']
+    with psycopg.connect(dbname=database) as db:
+        sql = db.execute
+        epochs = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
+
+        def account():
+            who, sid = 'user:'+str(uuid4()), str(uuid4())
+            x,y = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+            sql('INSERT INTO webos_identity.account(subject,username,password_hash,created) VALUES(%s,%s,%s,1)',
+                (who, 'qashifts'+uuid4().hex[:12], 'unusable'))
+            sql('INSERT INTO webos_identity.registered_session VALUES(%s,%s,%s,0,%s,%s,%s)',
+                (secrets.token_urlsafe(32),sid,who,int(time.time())+600,x,y))
+            sql('INSERT INTO webos_teams.enrolled VALUES(%s)',(who,))
+            sql("INSERT INTO webos_files.app_preview VALUES('shifts',%s)",(who,))
+            return who,sid,x,y,*epochs
+
+        @contextmanager
+        def session(creds):
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_files')
+                assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                for k,v in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),creds,strict=True):
+                    sql('SELECT set_config(%s,%s,true)',('webos_files.'+k,v))
+                if sql('SELECT webos_files.open_home()').fetchone()==('pending',):
+                    sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
+                yield
+                sql('RESET ROLE')
+
+        def one(stmt,*args):
+            return sql(stmt,args).fetchone()[0]
+
+        def deny(label,code,perform):
+            try:
+                with db.transaction():
+                    perform()
+            except psycopg.Error as err:
+                if err.sqlstate!=code:
+                    raise
+            else:
+                raise AssertionError(label)
+            checks.append(label)
+
+        def check(label,condition):
+            assert condition, label
+            checks.append(label)
+
+        def token(rev):
+            return f'{rev[0]}.{rev[1]}'
+
+        def save(doc,rev=None):
+            raw=json.dumps(doc,ensure_ascii=False).encode()
+            return sql('SELECT * FROM webos_files.accept_file(%s,%s,%s,%s,%s)',
+                (path,rev[2] if rev else None,raw,sha256(raw).hexdigest(),token(rev) if rev else None)).fetchone()
+
+        def options(base):
+            return one('SELECT webos_shifts.crew_options(%s,%s,%s)',team,path,token(base))
+
+        def assign(base,row,who,prior=None):
+            return one('SELECT webos_shifts.assign_crew(%s,%s,%s,%s,%s,%s)',team,path,token(base),int(row),who[0] if who else None,prior)
+
+        def mine():
+            return [r[0] for r in sql('SELECT * FROM webos_shifts.my_crew()')]
+
+        def submit(assignment,base,previous,request,end='11:00',start='08:00',status='present',note='Ground crew'):
+            return one('SELECT webos_shifts.submit_report(%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                       team,assignment,token(base),previous,request,status,start,end,note)
+
+        def review(report,base,decision='approved',reason='Reviewed against the crew slip'):
+            return one('SELECT webos_shifts.review_report(%s,%s,%s,%s,%s,%s)',team,path,token(base),report,decision,reason)
+
+        def current():
+            return sql('SELECT id,ordinal,digest FROM webos_files.file_info(%s)',(path,)).fetchone()
+
+        def reopen(base):
+            return json.loads(one('SELECT webos_shifts.open_native(%s,%s,%s)',path,*base[:2]))
+
+        def withdraw(assignment,report):
+            return one('SELECT webos_shifts.withdraw_report(%s,%s,%s,%s)',team,assignment,report,'Incorrect clock')
+
+        owner,worker,relief,outsider=[account() for _ in range(4)]
+        team,other=uuid4(),uuid4()
+        primary='shift004'
+        expected=deepcopy(document)
+        del expected['attendance'][primary]
+        with session(owner):
+            one('SELECT webos_teams.create_business(%s,%s)',team,'Branch and Bough')
+            for person in (worker,relief):
+                one('SELECT webos_teams.set_worker(%s,%s,true)',team,person[0])
+            base=save(expected)
+            settings=options(base)
+            check('Only two enrolled crew members offered',set(w['id'] for w in settings['workers'])=={worker[0],relief[0]})
+            us,jp=[next(s for s in settings['shifts'] if s['site']==n) for n in ('Yard','Depot')]
+            check('Local IDs collide safely across sites',us['row']!=jp['row'] and us['person']=='Pip Lane' and jp['person']=='Ren Aoki')
+            a=assign(base,us['row'],worker)
+            check('Repeated assignment returns its original ID',assign(base,us['row'],worker)==a)
+            b=assign(base,jp['row'],relief)
+            deny('Stale reassignment expected identifier','WF409',lambda:assign(base,us['row'],relief))
+            deny('Unrelated user unavailable for a grant','42501',lambda:assign(base,us['row'],outsider,a))
+        with session(outsider):
+            one('SELECT webos_teams.create_business(%s,%s)',other,'Independent yard')
+            separate=save(expected)
+            check('Colliding file, people and schedules remain separate',separate[0]!=base[0] and mine()==[])
+            deny('Another business cannot report this attendance','42501',lambda:submit(a,base,None,uuid4()))
+        with session(worker):
+            [shift]=mine()
+            check('Worker projection limited to assigned shift and own reports',
+                  set(shift)=={'business','assignment','person','site','zone','role','day','start','end','revision','reports'}
+                  and shift['person']=='Pip Lane' and shift['site']=='Yard' and shift['reports']==[])
+            deny('Cannot select unrelated worker shift','42501',lambda:submit(b,base,None,uuid4()))
+            deny('Read of underlying roster hours and pay denied','42501',lambda:sql('TABLE webos_shifts.employee'))
+            deny('Direct query of all reports denied','42501',lambda:sql('TABLE webos_shifts.crew_report'))
+            deny('Manager approval command denied','42501',lambda:review(uuid4(),base))
+            deny('Missing clock out refused','23514',lambda:submit(a,base,None,uuid4(),end=''))
+            deny('Equal clock times refused','23514',lambda:submit(a,base,None,uuid4(),end='08:00'))
+            deny('Clock times on absent report refused','23514',lambda:submit(a,base,None,uuid4(),status='absent'))
+            deny('Mistyped clock refused','23514',lambda:submit(a,base,None,uuid4(),end='25:00'))
+            first=uuid4()
+            check('Worker submits first clock report',submit(a,base,None,first,end='11:30')==first)
+            check('Exact worker retry yields same report',submit(a,base,None,first,end='11:30')==first)
+            deny('Same request ID with changed clock is refused','WF409',lambda:submit(a,base,None,first,end='11:20'))
+            deny('Second pending report refused','WF409',lambda:submit(a,base,first,uuid4()))
+        with session(owner):
+            check('Pending report leaves entire native roster unchanged',reopen(base)==expected and current()==base[:3])
+            deny('Manager cannot withdraw as worker','42501',lambda:withdraw(a,first))
+        with session(relief):
+            deny('Another crew member cannot withdraw','42501',lambda:withdraw(a,first))
+        with session(worker):
+            withdraw(a,first);withdraw(a,first)
+            second=uuid4()
+            submit(a,base,first,second,end='11:15')
+        with session(owner):
+            deny('Cannot approve withdrawn report','WF409',lambda:review(first,base))
+            review(second,base,'returned','Please check the end time')
+            check('Returned report leaves roster revision unchanged',current()==base[:3])
+            updated=deepcopy(expected);updated['employees'][0]['hourlyRate']=26
+            fresh=save(updated,base)
+        with session(worker):
+            [shift]=mine()
+            check('Worker can read return reason without personnel data',
+                  shift['reports'][1]['reason']=='Please check the end time' and 'hourlyRate' not in str(shift))
+            deny('Worker stale source refused','WF409',lambda:submit(a,base,second,uuid4()))
+            report=uuid4()
+            submit(a,fresh,second,report)
+        with session(owner):
+            deny('Manager stale source refused','WF409',lambda:review(report,base))
+            accepted=review(report,fresh)
+            final=current()
+            final_doc=deepcopy(updated)
+            final_doc['attendance'][primary]={'status':'present','clockIn':'08:00','clockOut':'11:00'}
+            check('Approval changes exactly one attendance record',token(final)==accepted and reopen(final)==final_doc)
+            check('Exact approval replay returns one accepted revision',review(report,fresh)==accepted and current()==final)
+            details=options(final)
+            us=next(s for s in details['shifts'] if s['site']=='Yard')
+            check('Manager sees three ordered reports and decisions',
+                  [r['outcome'] for r in us['reports']]==['withdrawn','returned','approved'] and us['reports'][-1]['revision']==accepted)
+        with session(relief):
+            night=uuid4()
+            submit(b,final,None,night,start='22:00',end='05:30',note='Depot clock')
+        with session(owner):
+            manual=deepcopy(final_doc)
+            local=manual['locations'][0]['backup']['attendance'][primary]
+            local.update(clockOut='05:40',note='Manager note')
+            changed=save(manual,final)
+            deny('Concurrent manual attendance preserved','WF409',lambda:review(night,changed))
+            review(night,changed,'returned','Review the manual correction')
+        with session(relief):
+            corrected=uuid4()
+            submit(b,changed,night,corrected,start='22:00',end='05:45',status='late')
+        with session(owner):
+            review(corrected,changed)
+            edition=current()
+            local.update(clockIn='22:00',clockOut='05:45',status='late')
+            check('Secondary site overnight approval preserves primary attendance and manager note',reopen(edition)==manual)
+            one('SELECT webos_teams.set_worker(%s,%s,false)',team,worker[0])
+        with session(worker):
+            check('Membership withdrawal removes worker listing',not mine())
+            deny('Revoked worker cannot repeat a prior successful report','42501',lambda:submit(a,fresh,second,report))
+        with session(owner):
+            one('SELECT webos_teams.set_worker(%s,%s,true)',team,worker[0])
+            details=options(edition)
+            check('Manager can still see retired worker decisions',len(details['retired'])==1 and
+                details['retired'][0]['reports'][-1]['revision']==accepted)
+        with session(worker):
+            check('Restored membership cannot reopen old assignment',not mine())
+        with session(owner):
+            row=next(s['row'] for s in options(edition)['shifts'] if s['site']=='Yard')
+            a2=assign(edition,row,worker)
+            moved=deepcopy(manual)
+            moved['shifts'][0]['start']='09:00'
+            after_move=save(moved,edition)
+            restored=save(manual,after_move)
+        with session(worker):
+            check('Changed then restored shift requires fresh assignment',not mine())
+        with session(owner):
+            row=next(s['row'] for s in options(restored)['shifts'] if s['site']=='Yard')
+            a3=assign(restored,row,worker)
+            check('Reassigned duty has a new identifier',len({a,a2,a3})==3)
+        expected_authorship=sql("""SELECT d.outcome,d.actor,r.worker FROM webos_shifts.crew_decision d
+            JOIN webos_shifts.crew_report p ON p.id=d.report JOIN webos_shifts.crew_assignment r ON r.id=p.assignment
+            WHERE r.business=%s ORDER BY d.decided_at""",(team,)).fetchall()
+        check('Original authors and manager approvals retained after withdrawal',len(expected_authorship)==5 and
+              all(actor==(person if result=='withdrawn' else owner[0]) for result,actor,person in expected_authorship))
+        db.rollback()
+    return dict(checks=checks)
