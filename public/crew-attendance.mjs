@@ -80,7 +80,7 @@ export function installCrewAttendance(studio, context, signal) {
       try {await work();}
       catch(error) {
         if (dialog.open && error.name!=='AbortError') status.textContent=error.status===409
-          ? 'The shift, report or roster changed. Refresh to review it. Reopen a changed manager roster from My files.'
+          ? 'The shift, report or roster changed. Reopen the saved roster and refresh to review it.'
           : error.status===403 ? 'This account does not have access to that action.' : error.message;
       } finally {busy=false;content.inert=false;refresh.disabled=false;}
     }
@@ -90,11 +90,14 @@ export function installCrewAttendance(studio, context, signal) {
     }
     function saved() {
       const info=studio.inspect();
-      return !info.dirty && info.acceptedRevision && info.path ? {path:info.path,revision:info.acceptedRevision} : null;
+      if (info.dirty || !info.acceptedRevision) return null;
+      if (info.project) return {project:info.project,revision:info.acceptedRevision};
+      return info.path ? {path:info.path,revision:info.acceptedRevision} : null;
     }
     function checkBinding(file) {
       const now=saved();
-      if (now?.path!==file.path || now?.revision!==file.revision) throw Error('Reopen the saved roster and refresh.');
+      if (!now || now.project!==file.project || now.path!==file.path || now.revision!==file.revision)
+        throw Error('Reopen the saved roster and refresh.');
     }
     function assigned(shift) {
       const card=node('section');
@@ -139,7 +142,7 @@ export function installCrewAttendance(studio, context, signal) {
     }
 
     async function management(file) {
-      if (!file) {content.append(node('p','Open a saved Shifts roster in My files to assign or review hours.'));return;}
+      if (!file) {content.append(node('p','Open or save a Shifts roster to assign or review hours.'));return;}
       const scope={business,...file};
       const options=await command('crew-options',scope);
       if (options.shifts.length) {
@@ -175,7 +178,7 @@ export function installCrewAttendance(studio, context, signal) {
                 if (outcome==='returned' && !reason.value.trim()) throw Error('Enter the correction needed.');
                 const receipt=await command('crew-review',{...scope,report:report.id,outcome,reason:reason.value.trim()});
                 if (outcome==='approved') {
-                  box.replaceChildren(node('p','Approved at '+receipt.acceptedRevision+'. Reopen the roster from My files to see the accepted hours.'));
+                  box.replaceChildren(node('p','Approved at '+receipt.acceptedRevision+'. Reopen the roster to see the accepted hours.'));
                   status.textContent='Attendance approved.';
                 } else {await render();status.textContent='Report returned for correction.';}
               }));

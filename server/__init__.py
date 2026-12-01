@@ -1,6 +1,7 @@
-"""Open an accepted roster in its owner's authenticated WebOS Files session."""
+"""Signed Shifts rosters and scoped crew attendance."""
 
 
+import base64
 import re
 from uuid import UUID
 
@@ -15,6 +16,9 @@ def read_native_project(db, names, item, ordinal):
 
 
 FIELDS = {
+    'project-list': ('after',),
+    'project-open': ('project', 'expectedRevision'),
+    'project-save': ('project', 'title', 'expectedRevision', 'data'),
     'crew-list': (),
     'business-create': ('business', 'name'),
     'business-member': ('business', 'worker', 'active'),
@@ -24,6 +28,7 @@ FIELDS = {
     'crew-withdraw': ('business', 'assignment', 'report', 'reason'),
     'crew-review': ('business', 'path', 'revision', 'report', 'outcome', 'reason'),
 }
+MAX_PROJECT_BYTES = 128 * 1024 * 1024
 
 
 def identifier(value):
@@ -36,17 +41,64 @@ def identifier(value):
     raise Denied('Expected an immutable identifier')
 
 
+def accepted_revision(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f-]{36}\.[1-9][0-9]{0,18}', value):
+        raise Denied('Expected an accepted revision')
+    identifier(value.split('.')[0])
+    return value
+
+
+def receipt(row):
+    item, title, revision, digest, size = row[:5]
+    return {'id': str(item), 'title': title, 'acceptedRevision': revision, 'sha256': digest, 'bytes': size}
+
+
+def project_request(store, principal, op, request):
+    if op == 'project-list':
+        after = request['after']
+        with store.tree(principal) as db:
+            rows = db.execute('SELECT * FROM webos_shifts.list_projects(%s)',
+                              (None if after is None else identifier(after),)).fetchall()
+        return {'projects': [receipt(row) for row in rows[:64]], 'next': str(rows[63][0]) if len(rows) > 64 else None}
+
+    item = identifier(request['project'])
+    expected = request['expectedRevision']
+    if expected is not None and not accepted_revision(expected).startswith(item+'.'):
+        raise Denied('Expected the selected roster revision')
+    if op == 'project-open':
+        with store.tree(principal) as db:
+            row = db.execute('SELECT * FROM webos_shifts.open_project(%s,%s)', (item, expected)).fetchone()
+        return {**receipt(row), 'data': base64.b64encode(row[5]).decode('ascii')}
+
+    title, encoded = request['title'], request['data']
+    if not isinstance(title, str) or title != title.strip() or not 1 <= len(title) <= 120:
+        raise Denied('Expected a Shifts roster name')
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= 4*((MAX_PROJECT_BYTES+2)//3):
+        raise Denied('Expected a bounded Shifts roster')
+    try:
+        body = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise Denied('Invalid Shifts roster encoding') from None
+    with store.mutation(principal) as db:
+        row = db.execute('SELECT * FROM webos_shifts.save_project(%s,%s,%s,%s)', (item, title, expected, body)).fetchone()
+    return receipt(row)
+
+
 def dispatch(store, principal, request):
     op = request.get('operation')
     if request.get('resource') != 'shifts' or not isinstance(op, str) or op not in FIELDS:
         raise Denied('Unknown crew command')
-    exact(request, ['resource', 'operation', *FIELDS[op]])
+    catalog = 'path' in FIELDS[op] and 'project' in request
+    fields = ('project' if catalog and field == 'path' else field for field in FIELDS[op])
+    exact(request, ['resource', 'operation', *fields])
+    if op in ('project-list', 'project-open', 'project-save'):
+        return project_request(store, principal, op, request)
     ids = {key: identifier(request[key]) for key in ('business', 'assignment', 'report', 'requestId') if key in request}
     team = ids.get('business')
-    path = list(parts(request['path'])) if 'path' in request else None
-    revision = request.get('revision')
-    if 'revision' in request and (not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f-]{36}\.[1-9][0-9]{0,18}', revision)):
-        raise Denied('Expected an accepted revision')
+    target = identifier(request['project']) if catalog else list(parts(request['path'])) if 'path' in request else None
+    revision = accepted_revision(request['revision']) if 'revision' in request else None
+    if catalog and not revision.startswith(target+'.'):
+        raise Denied('Expected the selected roster revision')
     previous = request.get('previous')
     if previous is not None:
         identifier(previous)
@@ -75,13 +127,16 @@ def dispatch(store, principal, request):
                 db.execute('SELECT webos_teams.set_worker(%s,%s,%s)', (team, worker, request['active']))
             return {'business': team}
         if op == 'crew-options':
-            return db.execute('SELECT webos_shifts.crew_options(%s,%s,%s)', (team, path, revision)).fetchone()[0]
+            query = ('SELECT webos_shifts.catalog_crew_options(%s,%s,%s)' if catalog else
+                     'SELECT webos_shifts.crew_options(%s,%s,%s)')
+            return db.execute(query, (team, target, revision)).fetchone()[0]
         if op == 'crew-assign':
             row = request['row']
             if not isinstance(row, str) or not re.fullmatch('[1-9][0-9]{0,18}', row) or int(row) > 9223372036854775807:
                 raise Denied('Choose a saved shift')
-            assigned, = db.execute('SELECT webos_shifts.assign_crew(%s,%s,%s,%s,%s,%s)',
-                                   (team, path, revision, int(row), worker, previous)).fetchone()
+            query = ('SELECT webos_shifts.catalog_assign_crew(%s,%s,%s,%s,%s,%s)' if catalog else
+                     'SELECT webos_shifts.assign_crew(%s,%s,%s,%s,%s,%s)')
+            assigned, = db.execute(query, (team, target, revision, int(row), worker, previous)).fetchone()
             return {'assignment': str(assigned) if assigned else None}
         if op == 'crew-report':
             if request['status'] not in ('present', 'late', 'absent'):
@@ -96,6 +151,7 @@ def dispatch(store, principal, request):
             return {'withdrawn': True}
         if request['outcome'] not in ('approved', 'returned'):
             raise Denied('Expected a review decision')
-        receipt, = db.execute('SELECT webos_shifts.review_report(%s,%s,%s,%s,%s,%s)',
-                              (team, path, revision, ids['report'], request['outcome'], request['reason'])).fetchone()
-        return {'acceptedRevision': receipt}
+        query = ('SELECT webos_shifts.catalog_review_report(%s,%s,%s,%s,%s,%s)' if catalog else
+                 'SELECT webos_shifts.review_report(%s,%s,%s,%s,%s,%s)')
+        accepted, = db.execute(query, (team, target, revision, ids['report'], request['outcome'], request['reason'])).fetchone()
+        return {'acceptedRevision': accepted}

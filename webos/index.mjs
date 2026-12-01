@@ -1,10 +1,12 @@
-import {mountBinaryStudio} from './binary-studio.mjs';
+import {createAppProjectStore, mountBinaryStudio} from './binary-studio.mjs';
 import manifest from './app.json' with {type:'json'};
+
+const projectStore = createAppProjectStore({resource:manifest.id, name:manifest.name, maxBytes:128 * 1024 * 1024});
 
 export function mount(host) {
   const studio = mountBinaryStudio(host, {
     name:manifest.name, extension:manifest.extension, openExtensions:[manifest.extension],
-    browserSession:true, scopedStorage:true,
+    browserSession:true, scopedStorage:true, projectStore,
   });
   if (host.session().public.kind === 'registered') {
     const controller = new AbortController();
