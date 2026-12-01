@@ -2,7 +2,9 @@
 
 Plan staff coverage, assign shifts, track availability and attendance, and review swap requests. Open **Office → Shifts** to create a schedule and add staff.
 
-Save an editable `.shifts` project in **My files** and reopen it from Files. Signed-in schedules belong to the WebOS workspace. Anon schedules are temporary within the guest session.
+Save an editable `.shifts` project in **My files** and reopen it from Files. Signed-in saves record the schedule, coverage and attendance in PostgreSQL with the accepted revision. My files builds the editable edition when you open or download it. Anon schedules are temporary within the guest session.
+
+Use **Crew attendance** to assign an existing team member to report a particular shift. The worker can submit and withdraw clock times for that shift. A manager can return the report for correction or approve attendance while keeping the scheduled times and report history. [Roster facts and permissions](server/README.md)
 
 In **Schedule → Published schedules**, record a local copy of the visible week. After a roster change, add a change note and publish a new revision. Open the history or download a CSV for any revision, including its overnight end dates and scheduled minutes after breaks.
 
