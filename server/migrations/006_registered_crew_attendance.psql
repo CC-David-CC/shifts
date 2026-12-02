@@ -1,0 +1,129 @@
+BEGIN;
+
+-- Crew assignments and attendance keep the existing membership and saved-revision checks.
+CREATE OR REPLACE FUNCTION webos_shifts.assign_project_crew(team uuid,names text[],item_id uuid,expected text,shift_row bigint,worker_id text,previous uuid)
+RETURNS uuid LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE owner_id text; target uuid; issued webos_shifts.crew_shift; existing webos_shifts.current_crew; result uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    owner_id:=webos_teams.manager(team); PERFORM webos_shifts.admit(owner_id);
+    IF item_id IS NULL THEN
+        target:=webos_teams.bind_project(team,names,expected,'shifts');
+    ELSE
+        target:=webos_teams.bind_app_project(team,item_id,expected,'shifts/1-json-1');
+    END IF;
+    SELECT s.* INTO issued FROM webos_shifts.crew_shift s JOIN webos_teams.project p
+      ON (p.owner_subject,p.item)=(s.subject,s.item) WHERE (p.business,p.project,s.row_id)=(team,target,shift_row)
+        AND expected=s.item::text||'.'||s.ordinal::text;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Review the saved shift' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO existing FROM webos_shifts.current_crew WHERE (business,project,row_id)=(team,target,shift_row);
+    IF existing.id IS DISTINCT FROM previous AND existing.worker IS DISTINCT FROM worker_id THEN
+        RAISE EXCEPTION 'Crew assignment changed' USING ERRCODE='WF409'; END IF;
+    IF worker_id IS NOT NULL THEN
+        IF NOT webos_files.app_available_to('shifts',worker_id) OR NOT webos_teams.available_to(worker_id) THEN
+            RAISE EXCEPTION 'Worker unavailable' USING ERRCODE='42501';
+        END IF;
+        PERFORM webos_teams.set_grant(team,target,worker_id,'shifts.report-attendance',true);
+        IF existing.worker=worker_id THEN RETURN existing.id; END IF;
+    END IF;
+    UPDATE webos_shifts.crew_assignment SET retired_at=clock_timestamp() WHERE id=existing.id;
+    IF worker_id IS NOT NULL THEN
+        INSERT INTO webos_shifts.crew_assignment(business,issued_shift,worker) VALUES(team,shift_row,worker_id) RETURNING id INTO result;
+    END IF;
+    RETURN result;
+END; $$;
+
+CREATE OR REPLACE FUNCTION webos_shifts.review_project_report(team uuid,names text[],item_id uuid,expected text,report_id uuid,verdict text,explanation text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text; entry webos_shifts.current_roster; submitted webos_shifts.crew_report; accepted webos_shifts.crew_decision;
+    current_shift webos_shifts.current_crew; issued webos_shifts.crew_shift; document jsonb; record_path text[]; clock_record jsonb;
+    raw bytea; ref bigint; token text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.manager(team); PERFORM webos_shifts.admit(who);
+    IF verdict IS NULL OR verdict NOT IN ('approved','returned') THEN RAISE EXCEPTION 'Unknown review outcome' USING ERRCODE='22023'; END IF;
+    entry:=webos_shifts.roster_for_actor(who,names,item_id);
+    SELECT * INTO submitted FROM webos_shifts.crew_report WHERE id=report_id;
+    SELECT * INTO current_shift FROM webos_shifts.current_crew
+        WHERE (id,business,subject,item)=(submitted.assignment,team,who,entry.id);
+    IF NOT FOUND OR NOT webos_files.app_available_to('shifts',current_shift.worker)
+        OR NOT webos_teams.available_to(current_shift.worker)
+        OR NOT EXISTS(SELECT FROM webos_teams.member m
+            JOIN webos_teams.project_grant g ON (g.business,g.subject)=(m.business,m.subject)
+            WHERE (m.business,m.subject,m.role,g.project,g.command)=
+                (team,current_shift.worker,'worker',current_shift.project,'shifts.report-attendance')
+            FOR SHARE OF m,g) THEN
+        RAISE EXCEPTION 'Report unavailable' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO accepted FROM webos_shifts.crew_decision WHERE report=report_id;
+    IF FOUND THEN
+        IF (accepted.actor,accepted.outcome,accepted.reason) IS DISTINCT FROM (who,verdict,explanation) THEN
+            RAISE EXCEPTION 'Report already decided' USING ERRCODE='WF409'; END IF;
+        RETURN (SELECT token_value.token FROM webos_exchange.revision_info token_value WHERE token_value.revision=accepted.revision);
+    END IF;
+    IF expected IS DISTINCT FROM entry.id::text||'.'||entry.ordinal::text THEN RAISE EXCEPTION 'Reopen the roster' USING ERRCODE='WF409'; END IF;
+    IF verdict='approved' THEN
+        SELECT * INTO STRICT issued FROM webos_shifts.crew_shift WHERE row_id=submitted.observed_shift;
+        IF current_shift.attendance IS DISTINCT FROM issued.attendance THEN
+            RAISE EXCEPTION 'Existing attendance changed. Return the report for review.' USING ERRCODE='WF409'; END IF;
+        document:=webos_shifts.export_native(current_shift.snapshot);
+        record_path:=ARRAY['attendance',current_shift.native_id];
+        IF current_shift.pos>0 THEN record_path:=ARRAY['locations',(current_shift.pos-1)::text,'backup']||record_path; END IF;
+        clock_record:=coalesce(current_shift.attendance,'{}')||jsonb_build_object('status',submitted.status,'clockIn',submitted.clock_in,'clockOut',submitted.clock_out);
+        IF document#>record_path IS DISTINCT FROM clock_record THEN
+            raw:=convert_to(jsonb_set(document,record_path,clock_record)::text,'UTF8');
+            IF item_id IS NULL THEN
+                SELECT f.ordinal INTO STRICT entry.ordinal
+                FROM webos_files.accept_file(names,entry.digest,raw,encode(sha256(raw),'hex'),expected) f;
+            ELSE
+                SELECT split_part(p.revision,'.',2)::bigint INTO STRICT entry.ordinal
+                FROM webos_shifts.save_project(entry.id,entry.title,expected,raw) p;
+            END IF;
+        END IF;
+        ref:=webos_exchange.reference(who,entry.id,entry.ordinal); token:=entry.id::text||'.'||entry.ordinal::text;
+    END IF;
+    INSERT INTO webos_shifts.crew_decision(report,outcome,actor,reason,revision) VALUES(report_id,verdict,who,explanation,ref);
+    RETURN token;
+END; $$;
+
+CREATE OR REPLACE FUNCTION webos_shifts.project_crew_options(team uuid,names text[],item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.manager(team); entry webos_shifts.current_roster; snap bigint;
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    entry:=webos_shifts.roster_for_actor(who,names,item_id);
+    IF expected IS DISTINCT FROM entry.id::text||'.'||entry.ordinal::text THEN RAISE EXCEPTION 'Reopen the roster' USING ERRCODE='WF409'; END IF;
+    SELECT row_id INTO snap FROM webos_shifts.snapshot WHERE (subject,item,ordinal)=(who,entry.id,entry.ordinal);
+    IF NOT FOUND OR EXISTS(SELECT FROM webos_teams.project WHERE (owner_subject,item)=(who,entry.id) AND (business,kind)<>(team,'shifts'))
+        THEN RAISE EXCEPTION 'Roster unavailable' USING ERRCODE='42501'; END IF;
+    RETURN jsonb_build_object('workers',coalesce((SELECT jsonb_agg(jsonb_build_object('id',m.subject,'name',u.username) ORDER BY u.username)
+        FROM webos_teams.member m JOIN webos_identity.account u USING(subject)
+        WHERE m.business=team AND m.role='worker' AND webos_files.app_available_to('shifts',m.subject)
+          AND webos_teams.available_to(m.subject)),'[]'::jsonb),
+        'shifts',coalesce((SELECT jsonb_agg(jsonb_build_object('row',s.row_id::text,'site',s.site_name,'zone',s.zone,
+            'person',s.person,'role',s.role,'day',s.day,'start',s.start_time,'end',s.end_time,'worker',a.worker,
+            'assignment',a.id,'attendance',s.attendance,'reports',webos_shifts.report_history(a.id)) ORDER BY s.day,s.start_time,s.pos,s.native_id)
+        FROM webos_shifts.crew_shift s LEFT JOIN webos_shifts.current_crew a ON (a.business,a.row_id)=(team,s.row_id)
+        WHERE s.snapshot=snap),'[]'::jsonb),
+        'retired',coalesce((SELECT jsonb_agg(jsonb_build_object('person',s.person,'site',s.site_name,'day',s.day,'role',s.role,
+            'worker',a.worker,'reports',webos_shifts.report_history(a.id)) ORDER BY a.assigned_at)
+        FROM webos_shifts.crew_assignment a JOIN webos_shifts.crew_shift s ON s.row_id=a.issued_shift
+        WHERE (a.business,s.subject,s.item)=(team,who,entry.id) AND a.retired_at IS NOT NULL
+          AND EXISTS(SELECT FROM webos_shifts.crew_report r WHERE r.assignment=a.id)),'[]'::jsonb));
+END; $$;
+
+CREATE OR REPLACE FUNCTION webos_shifts.worker_shift(team uuid,assignment_id uuid,operation text) RETURNS webos_shifts.current_crew
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor(operation); selected webos_shifts.current_crew;
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO selected FROM webos_shifts.current_crew WHERE (business,id,worker)=(team,assignment_id,who);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Crew assignment unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM webos_teams.assigned_project(team,selected.project,'shifts','shifts.report-attendance',operation);
+    IF NOT webos_files.app_available_to('shifts',selected.subject) THEN
+        RAISE EXCEPTION 'Crew assignment unavailable' USING ERRCODE='42501';
+    END IF;
+    RETURN selected;
+END; $$;
+
+COMMIT;

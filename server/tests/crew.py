@@ -10,25 +10,31 @@ from uuid import uuid4
 import psycopg
 
 
-def verify_crew(database, document, *, generated=False, catalog=False):
+def verify_crew(database, document, *, generated=False, catalog=False, registered=False):
     prefix='webos_qa_shifts_generated' if generated else 'webos_qa_shifts_team_'
-    if not database.startswith(prefix):
+    if not database.startswith(prefix) and not (registered and database=='webos_qa_lantern_financing_verified01'):
         raise ValueError('A disposable Shifts team database is required')
     checks = []
     path = ['Crew.shifts']
     with psycopg.connect(dbname=database) as db:
         sql = db.execute
         epochs = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
+        if registered:
+            sql("INSERT INTO webos_files.released_app VALUES('shifts')")
+            sql('INSERT INTO webos_teams.registered_access VALUES(true)')
 
-        def account():
+        def account(*, command_only=False):
             who, sid = 'user:'+str(uuid4()), str(uuid4())
             x,y = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
             sql('INSERT INTO webos_identity.account(subject,username,password_hash,created) VALUES(%s,%s,%s,1)',
                 (who, 'qashifts'+uuid4().hex[:12], 'unusable'))
             sql('INSERT INTO webos_identity.registered_session VALUES(%s,%s,%s,0,%s,%s,%s)',
                 (secrets.token_urlsafe(32),sid,who,int(time.time())+600,x,y))
-            sql('INSERT INTO webos_teams.enrolled VALUES(%s)',(who,))
-            sql("INSERT INTO webos_files.app_preview VALUES('shifts',%s)",(who,))
+            if not registered:
+                sql('INSERT INTO webos_teams.enrolled VALUES(%s)',(who,))
+                sql("INSERT INTO webos_files.app_preview VALUES('shifts',%s)",(who,))
+            if command_only:
+                sql('INSERT INTO webos_files.command_only_account VALUES(%s)',(who,))
             return who,sid,x,y,*epochs
 
         @contextmanager
@@ -114,6 +120,7 @@ def verify_crew(database, document, *, generated=False, catalog=False):
             return one('SELECT webos_shifts.withdraw_report(%s,%s,%s,%s)',team,assignment,report,'Incorrect clock')
 
         owner,worker,relief,outsider=[account() for _ in range(4)]
+        limited=account(command_only=True) if registered else None
         team,other=uuid4(),uuid4()
         primary='shift004'
         expected=deepcopy(document)
@@ -122,6 +129,8 @@ def verify_crew(database, document, *, generated=False, catalog=False):
             one('SELECT webos_teams.create_business(%s,%s)',team,'Branch and Bough')
             for person in (worker,relief):
                 one('SELECT webos_teams.set_worker(%s,%s,true)',team,person[0])
+            if registered:
+                one('SELECT webos_teams.set_worker(%s,%s,true)',team,limited[0])
             base=save(expected)
             if catalog:
                 check('Owner lists the canonical roster ID, revision and digest',
@@ -129,9 +138,12 @@ def verify_crew(database, document, *, generated=False, catalog=False):
                 check('A lost create reply returns the original project revision',save(expected,item=base[0])==base)
                 deny('Wrong app is refused','22023',lambda:save(dict(expected,app='hiring'),base))
             settings=options(base)
-            check('Only two enrolled crew members offered',set(w['id'] for w in settings['workers'])=={worker[0],relief[0]})
+            check('Only two eligible crew members offered',set(w['id'] for w in settings['workers'])=={worker[0],relief[0]})
             us,jp=[next(s for s in settings['shifts'] if s['site']==n) for n in ('Yard','Depot')]
             check('Local IDs collide safely across sites',us['row']!=jp['row'] and us['person']=='Pip Lane' and jp['person']=='Ren Aoki')
+            if registered:
+                deny('A command-only Team member without Shifts eligibility cannot receive a crew assignment',
+                     '42501',lambda:assign(base,us['row'],limited))
             a=assign(base,us['row'],worker)
             check('Repeated assignment returns its original ID',assign(base,us['row'],worker)==a)
             b=assign(base,jp['row'],relief)
