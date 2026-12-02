@@ -104,6 +104,11 @@ export function installCrewAttendance(studio, context, signal) {
       card.dataset.assignment=shift.assignment;
       card.dataset.business=shift.business;
       card.append(node('h3',businessName ? businessName+' · '+describe(shift) : describe(shift)),history(shift.reports));
+      if (shift.readOnly) {
+        drafts.delete(shift.assignment);
+        card.append(node('p','This roster is closed. Submitted reports are read-only.'));
+        return card;
+      }
       const last=shift.reports.at(-1);
       const scope={business:shift.business,assignment:shift.assignment};
       if (last?.outcome==='pending') {

@@ -10,16 +10,29 @@ from uuid import uuid4
 import psycopg
 
 
-def verify_crew(database, document, *, generated=False, catalog=False, registered=False):
+def verify_crew(database, document, *, generated=False, catalog=False, registered=False, retirement=False, migrations=()):
     prefix='webos_qa_shifts_generated' if generated else 'webos_qa_shifts_team_'
-    if not database.startswith(prefix) and not (registered and database=='webos_qa_lantern_financing_verified01'):
+    if retirement:
+        expected_database, count = (
+            ('webos_qa_retired_field_service_package01',230) if migrations else ('webos_qa_retired_shifts_package01',231)
+        )
+        if (database,generated,registered)!=(expected_database,True,True):
+            raise ValueError('Use the isolated Shifts retirement restore')
+    elif not database.startswith(prefix) and not (registered and database=='webos_qa_lantern_financing_verified01'):
         raise ValueError('A disposable Shifts team database is required')
     checks = []
     path = ['Crew.shifts']
     with psycopg.connect(dbname=database) as db:
         sql = db.execute
         epochs = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
-        if registered:
+        if retirement:
+            assert sql('SELECT count(*) FROM webos_release.migration').fetchone()==(count,)
+            if migrations:
+                sql('SET LOCAL ROLE webos_live_migrator')
+                for migration in migrations:
+                    sql(migration)
+                sql('RESET ROLE')
+        elif registered:
             sql("INSERT INTO webos_files.released_app VALUES('shifts')")
             sql('INSERT INTO webos_teams.registered_access VALUES(true)')
 
@@ -38,13 +51,13 @@ def verify_crew(database, document, *, generated=False, catalog=False, registere
             return who,sid,x,y,*epochs
 
         @contextmanager
-        def session(creds):
+        def session(creds, ready=True):
             with db.transaction():
                 sql('SET LOCAL ROLE webos_live_files')
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
                 for k,v in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),creds,strict=True):
                     sql('SELECT set_config(%s,%s,true)',('webos_files.'+k,v))
-                if sql('SELECT webos_files.open_home()').fetchone()==('pending',):
+                if ready and sql('SELECT webos_files.open_home()').fetchone()==('pending',):
                     sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
                 yield
                 sql('RESET ROLE')
@@ -275,5 +288,90 @@ def verify_crew(database, document, *, generated=False, catalog=False, registere
                   revision[:4]==('shifts/1-json-1',None,True,True) and json.loads(revision[4])==final_doc)
             if catalog:
                 check('App catalog has no Files location',not one('SELECT EXISTS(SELECT FROM webos_files.location WHERE (subject,id)=(%s,%s))',owner[0],base[0]))
+        if retirement:
+            def purge():
+                with db.transaction():
+                    sql('SET LOCAL ROLE webos_live_renewal')
+                    assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                    stats=one('SELECT webos_credit.purge_retired_files(%s)',owner[0])
+                    sql('RESET ROLE')
+                    return stats
+
+            def revisions(row):
+                return [r[0] for r in sql('SELECT ordinal FROM webos_files.revision '
+                    'WHERE (subject,id)=(%s,%s) ORDER BY ordinal',(owner[0],row[0]))]
+
+            with session(relief):
+                pending=uuid4()
+                assert submit(b,restored,corrected,pending, start='22:05',end='05:45',status='late')==pending
+                [active]=mine()
+            normal_path=path
+            with session(owner):
+                draft_only=deepcopy(manual)
+                draft_only['employees'][0]['hourlyRate']=961
+                late=save(draft_only,restored)
+                assert late[1]==restored[1]+1
+                deny('Files cannot invoke the private roster deleter','42501',lambda:one(
+                    'SELECT webos_shifts.purge_private_project(%s,%s)',owner[0],base[0]))
+                path=['Unreported duty.shifts']
+                unreported=save(expected)
+                unsigned=assign(unreported,next(s['row'] for s in options(unreported)['shifts'] if s['site']=='Yard'),worker)
+                path=['Private proposed roster.shifts']
+                personal=save(draft_only)
+            path=normal_path
+            deny('Renewal cannot purge an active roster owner','42501',purge)
+            one('SELECT webos_credit.finish_signup(%s)',owner[0])
+            charge=str(uuid4())
+            one("SELECT webos_ledger.reserve_charge(%s,%s,9801,'Synthetic prior charge')",charge,owner[0])
+            one("SELECT webos_ledger.finish_charge(%s,%s,'posted')",charge,owner[0])
+            due=one('UPDATE webos_credit.account_lifetime SET paid_through='
+                    'floor(extract(epoch FROM clock_timestamp()))-60 WHERE subject=%s RETURNING paid_through',owner[0])
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_renewal')
+                assert one('SELECT webos_credit.process_due(%s,%s)',owner[0],due)=='retiring'
+                assert one('SELECT webos_credit.process_due(%s,%s)',owner[0],due)=='skipped'
+                sql('RESET ROLE')
+            check('Attendance grants never capture the latest roster and pay rates',not one(
+                'SELECT EXISTS(SELECT FROM webos_teams.retired_project_entry WHERE subject=%s)',owner[0]))
+            result=purge()
+            assert (result['removed'],result['preserved'],result['deferred'])==(3 if catalog else 2,1,0),result
+            sql('SET CONSTRAINTS ALL IMMEDIATE')
+            history=(base,fresh,final,changed,edition,restored)
+            check('All and only issued, observed and accepted report editions survive',
+                  revisions(base)==[row[1] for row in history])
+            for row in history:
+                binary=one('SELECT webos_files.revision_bytes(%s,%s,%s)',owner[0],*row[:2])
+                assert sha256(binary).hexdigest()==row[2],row
+            checks.append('Every protected roster edition reconstructs its exact accepted digest')
+            check('Private rosters and unreported assignments are removed, including an assignment on a retained edition',
+                  not revisions(personal) and not revisions(unreported) and not one(
+                    'SELECT EXISTS(SELECT FROM webos_shifts.crew_assignment WHERE id=ANY(%s))',[unsigned,a2,a3]))
+            check('Cleanup retries preserve the same receipts and report zero further deletions',purge()==dict(
+                removed=0,content=0,directories=0,preserved=result['preserved'],deferred=0))
+            with session(relief):
+                [archived]=mine()
+                check('Granted worker sees their own submitted and accepted history with the original overnight plan',
+                      archived==dict(active,readOnly=True) and archived['start']=='22:00' and archived['end']=='06:00'
+                      and [r['id'] for r in archived['reports']]==list(map(str,(night,corrected,pending)))
+                      and [r['outcome'] for r in archived['reports']]==['returned','approved','pending']
+                      and archived['reports'][1]['revision']==token(edition) and archived['reports'][1]['clockOut']=='05:45')
+                deny('The attendance grant still cannot open the roster','WF404',lambda:reopen(edition))
+                deny('New submissions are forbidden after the owner retires','42501',lambda:submit(b,restored,pending,uuid4()))
+                deny('Archived pending reports cannot be edited or withdrawn','42501',lambda:withdraw(b,pending))
+                deny('The raw retirement projection remains private','42501',lambda:sql('TABLE webos_shifts.receipt_editions'))
+            with session(worker):
+                check('Rejoined membership cannot reveal an earlier withdrawn assignment',mine()==[])
+            with session(outsider):
+                check('The unrelated business still has no crew reports from this roster',mine()==[] and reopen(separate)==expected)
+            with session(owner,ready=False):
+                deny('Retired owner’s prior signed session cannot reopen Files','42501',lambda:one('SELECT webos_files.open_home()'))
+            sql('DELETE FROM webos_teams.member WHERE (business,subject)=(%s,%s)',(team,relief[0]))
+            with session(relief):
+                check('Revoking membership immediately removes the archived view',mine()==[])
+            check('Both approvals and all six independently submitted reports retain their original actors',
+                  expected_authorship==sql("""SELECT d.outcome,d.actor,a.worker FROM webos_shifts.crew_decision d
+                    JOIN webos_shifts.crew_report r ON r.id=d.report JOIN webos_shifts.crew_assignment a ON a.id=r.assignment
+                    WHERE a.business=%s ORDER BY d.decided_at""",(team,)).fetchall()
+                  and one('SELECT count(*) FROM webos_shifts.crew_report WHERE assignment IN (%s,%s)',a,b)==6)
         db.rollback()
-    return dict(checks=checks)
+    return dict(checks=checks, uiFixture=dict(active=active,archived=archived)) if retirement else dict(checks=checks)

@@ -19,6 +19,8 @@ Migration 004 registers the existing `.shifts` format with the generated Files c
 
 Migration 005 adds the Shifts app catalog. The roster ID and revision still identify the same normalized facts as a named file. Draft copies receive their own IDs and generated revisions. The catalog uses the existing WebOS quota and preview checks and the same assignment, report and decision relationships as My files.
 
+Migration 007 removes unreferenced roster drafts and assignments with no submitted reports when an owner retires. A submitted report keeps its issued and observed schedules. A manager’s approval also retains the exact accepted roster revision. The current attendance grant lets the worker view their own history in **Crew attendance** after the roster closes. A submitted report can stay pending in that history. The closed roster accepts no further submissions, withdrawals or approvals. Revoking membership ends the worker’s view while the original records remain.
+
 The arborist fixture records four scheduled hours and three hours of attendance. The rate supports a local cost estimate. Authority to approve billable hours or post a payable belongs to separate workflows.
 
 Regenerate the schema with `python3 server/schema/generate.py`. Apply the numbered migrations in order using the existing WebOS migration owner and Files role. The native tests run against a disposable database through the actual non-owner Files role. They cover round trips, rejected imports, current revision checks, a recovered draft, two sites with identical staff IDs and separate account scopes.
