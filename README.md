@@ -1,6 +1,6 @@
 # Shifts for WebOS
 
-Plan staff coverage, assign shifts, track availability and attendance, and review swap requests. Open **Office → Shifts** to create a schedule and add staff.
+Plan staff coverage, assign shifts, track availability and attendance, and review swap requests. Open **Management → People & Projects → Shifts** to create a schedule and add staff.
 
 Signed in, use **Shifts → Open** to find your rosters. **Save** records the schedule, coverage and attendance in PostgreSQL with the accepted revision. **Download** generates an editable `.shifts` backup. **Open from My files** opens an existing named roster. Anon schedules are temporary within the guest session.
 
