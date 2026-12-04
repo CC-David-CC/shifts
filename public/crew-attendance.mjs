@@ -215,8 +215,8 @@ export function installCrewAttendance(studio, context, signal) {
         const member=input();member.autocomplete='off';
         content.append(node('h3','Manage crew'),field('Business',teams),field('Worker account ID',member),
           button('Add worker',async()=>{
-            await command('business-member',{business,worker:member.value.trim(),active:true});
-            await render();status.textContent='Worker membership confirmed.';
+            const membership=await command('business-member',{business,worker:member.value.trim(),active:true});
+            await render();status.textContent=membership.invited?'Invitation sent. The worker can accept in My businesses.':'Worker membership confirmed.';
           }),button('Remove worker from business',async()=>{
             const worker=member.value.trim();
             if (!worker) throw Error('Enter the worker’s account ID.');

@@ -6,6 +6,7 @@ import re
 from uuid import UUID
 
 from webos_storage.policy import Denied, exact, parts
+from webos_storage.team_projects import set_worker_membership
 
 
 def read_native_project(db, names, item, ordinal):
@@ -124,7 +125,7 @@ def dispatch(store, principal, request):
             else:
                 if not isinstance(request['active'], bool):
                     raise Denied('Expected membership state')
-                db.execute('SELECT webos_teams.set_worker(%s,%s,%s)', (team, worker, request['active']))
+                return {'business': team, **set_worker_membership(db, team, worker, request['active'])}
             return {'business': team}
         if op == 'crew-options':
             query = ('SELECT webos_shifts.catalog_crew_options(%s,%s,%s)' if catalog else
