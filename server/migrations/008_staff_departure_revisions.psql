@@ -1,0 +1,62 @@
+BEGIN;
+
+-- The departure command authorizes a single generated roster edition and
+-- preserves the named manager as its actual signer. Other writes retain the
+-- existing owner and preview checks.
+CREATE TABLE webos_shifts.staff_departure_revision (
+    subject text,
+    item uuid,
+    ordinal bigint,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    digest text NOT NULL CHECK(digest ~ '^[0-9a-f]{64}$'),
+    PRIMARY KEY (subject,item,ordinal),
+    FOREIGN KEY (subject,item,ordinal) REFERENCES webos_files.revision DEFERRABLE INITIALLY DEFERRED
+);
+ALTER TABLE webos_shifts.staff_departure_revision ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE webos_shifts.staff_departure_revision FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION webos_shifts.accept_revision() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE edition bigint;
+BEGIN
+    IF TG_TABLE_NAME='revision' THEN
+        IF NEW.codec IS DISTINCT FROM 'shifts/1-json-1'
+           AND NOT EXISTS(SELECT FROM webos_files.location WHERE (subject,id)=(NEW.subject,NEW.id) AND lower(name) LIKE '%.shifts')
+           AND NOT EXISTS(SELECT FROM webos_files.preview_item WHERE (subject,id,app)=(NEW.subject,NEW.id,'shifts'))
+           THEN RETURN NEW; END IF;
+        IF NEW.actor IS DISTINCT FROM NEW.subject THEN
+            IF NEW.codec IS DISTINCT FROM 'shifts/1-json-1' OR NEW.actor IS DISTINCT FROM webos_files.active_subject()
+                OR NOT webos_files.app_available_to('shifts',NEW.actor)
+                OR NOT webos_files.app_available_to('shifts',NEW.subject)
+                OR NOT EXISTS(SELECT FROM webos_shifts.staff_departure_revision r
+                    WHERE (r.subject,r.item,r.ordinal,r.actor,r.digest)=(NEW.subject,NEW.id,NEW.ordinal,NEW.actor,NEW.digest))
+            THEN RAISE EXCEPTION 'A signed staff departure is required for a delegated roster change' USING ERRCODE='42501'; END IF;
+        ELSE
+            PERFORM webos_shifts.admit(NEW.subject);
+        END IF;
+        edition:=NEW.ordinal;
+    ELSE
+        IF (lower(NEW.name) NOT LIKE '%.shifts' AND NOT EXISTS(SELECT FROM webos_files.preview_item
+               WHERE (subject,id,app)=(NEW.subject,NEW.id,'shifts')))
+           OR EXISTS(SELECT FROM webos_files.item WHERE (subject,id)=(NEW.subject,NEW.id) AND directory) THEN RETURN NEW; END IF;
+        PERFORM webos_shifts.admit(NEW.subject);
+        SELECT max(ordinal) INTO edition FROM webos_files.revision WHERE (subject,id)=(NEW.subject,NEW.id);
+    END IF;
+    IF edition IS NULL THEN RETURN NEW; END IF;
+    IF EXISTS(SELECT FROM webos_files.revision r WHERE (r.subject,r.id,r.ordinal)=(NEW.subject,NEW.id,edition)
+               AND r.codec IS NOT NULL AND r.codec<>'shifts/1-json-1') THEN
+        RAISE EXCEPTION 'File belongs to another application' USING ERRCODE='22023';
+    END IF;
+    PERFORM webos_shifts.import_native(NEW.subject,NEW.id,edition);
+    INSERT INTO webos_files.versioned_item VALUES(NEW.subject,NEW.id) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_files.preview_item VALUES(NEW.subject,NEW.id,'shifts') ON CONFLICT DO NOTHING;
+    IF NOT EXISTS(SELECT FROM webos_files.preview_item WHERE (subject,id,app)=(NEW.subject,NEW.id,'shifts')) THEN
+        RAISE EXCEPTION 'File belongs to another application' USING ERRCODE='22023';
+    END IF;
+    RETURN NEW;
+EXCEPTION WHEN data_exception OR integrity_constraint_violation OR no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION 'Invalid Shifts project' USING ERRCODE='22023';
+END;
+$$;
+
+COMMIT;

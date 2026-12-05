@@ -15,6 +15,8 @@ export function mount(host) {
     studio.ready.then(async () => {
       const context = await host.storage.workspaceFileContext();
       if (controller.signal.aborted || !context.valid()) return;
+      const {installStaffPlacement} = await import('./staff-placement.mjs');
+      installStaffPlacement(studio,context,controller.signal,'shifts');
       const {installCrewAttendance} = await import('./native/crew-attendance.mjs');
       await installCrewAttendance(studio, context, controller.signal);
       const {installEmergencyRelief} = await import('./emergency-relief.mjs');
