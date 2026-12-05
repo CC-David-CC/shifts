@@ -63,13 +63,27 @@ SCHEDULE_COMMANDS = {
     'patrol-accept': ('patrol_accept_handover', ('patrol',)),
     'patrol-approve': ('patrol_approve', ('patrol', 'target', 'note')),
     'patrol-receive': ('patrol_receive', ('patrol', 'folder')),
+    'fire-watch-list': ('watch_list', ()),
+    'fire-watch-open': ('watch_open', ('watch',)),
+    'fire-watch-options': ('watch_options', ('board', 'watch', 'project', 'revision')),
+    'fire-watch-start': ('watch_start', ('target', 'board', 'propertyProject', 'propertyRevision',
+                                        'propertyBook', 'property', 'restoration', 'fieldRevision', 'authority', 'area', 'instructions')),
+    'fire-watch-assign': ('watch_assign', ('watch', 'target', 'board', 'version', 'shift')),
+    'fire-watch-handover': ('watch_handover', ('watch', 'duty', 'target', 'note')),
+    'fire-watch-arrive': ('watch_arrive', ('watch', 'duty')),
+    'fire-watch-end-duty': ('watch_end_duty', ('watch', 'duty', 'action', 'note')),
+    'fire-watch-entry': ('watch_entry', ('watch', 'duty', 'target', 'note')),
+    'fire-watch-request': ('watch_request', ('watch', 'target', 'note')),
+    'fire-watch-release': ('watch_release', ('watch', 'target', 'authorization', 'note')),
+    'fire-watch-receive': ('watch_receive', ('watch', 'folder')),
 }
 SCHEDULE_READS = {'staffing-list', 'staffing-catalog', 'staffing-options', 'staffing-open',
                   'shift-relief-list', 'shift-relief-open', 'shift-relief-options',
-                  'patrol-list', 'patrol-open', 'patrol-options'}
+                  'patrol-list', 'patrol-open', 'patrol-options',
+                  'fire-watch-list', 'fire-watch-open', 'fire-watch-options'}
 
 
-def patrol_argument(key, value):
+def site_log_argument(key, value):
     if key == 'round':
         if type(value) is not int or not 1 <= value <= 40:
             raise Denied('Choose a patrol round')
@@ -93,10 +107,18 @@ def patrol_argument(key, value):
         return Jsonb(value)
     elif key == 'folder':
         return list(parts(value))
+    elif key == 'authority':
+        if not isinstance(value, str) or not value.startswith('user:'):
+            raise Denied('Select a designated account')
+        identifier(value[5:])
+    elif key == 'action':
+        if value not in ('cancel', 'leave'):
+            raise Denied('Choose a coverage action')
     else:
-        limit = {'area': 200, 'title': 120, 'note': 2000, 'detail': 2000, 'instructions': 2000}.get(key, 500)
+        limit = {'area': 200, 'title': 120, 'note': 2000, 'detail': 2000, 'instructions': 2000,
+                 'authorization': 160}.get(key, 500)
         if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit or '\x00' in value:
-            raise Denied('Complete the highlighted patrol details')
+            raise Denied('Complete the highlighted site log details')
     return value
 
 
@@ -107,11 +129,13 @@ def schedule_request(store, principal, request):
     arguments = []
     for key in fields:
         value = request[key]
-        if operation == 'patrol-options' and request['source'] == 'shifts' and key in {'project', 'revision'} and value is None:
+        if value is None and ((operation == 'patrol-options' and request['source'] == 'shifts' and key in {'project', 'revision'})
+                              or operation == 'fire-watch-options'):
             arguments.append(None)
             continue
         if key in {'target', 'business', 'scope', 'project', 'board', 'request', 'incident', 'offer',
-                   'previousOffer', 'visitAssignment', 'patrol', 'nextBoard', 'propertyProject', 'fieldProject'}:
+                   'previousOffer', 'visitAssignment', 'patrol', 'nextBoard', 'propertyProject', 'fieldProject',
+                   'watch', 'duty', 'restoration'}:
             value = identifier(value)
         elif key in {'version', 'nextVersion'}:
             if (value is not None or operation != 'staffing-open') and (type(value) is not int or not 0 < value < 2**63):
@@ -136,8 +160,8 @@ def schedule_request(store, principal, request):
                     raise Denied('Choose the enrolled account for each named worker')
                 identifier(worker[5:])
             value = Jsonb(value)
-        elif operation.startswith('patrol-'):
-            value = patrol_argument(key, value)
+        elif operation.startswith(('patrol-', 'fire-watch-')):
+            value = site_log_argument(key, value)
         elif not (value is None and (key == 'replacement' or (operation == 'shift-relief-options' and key == 'shift'))):
             limit = 2000 if key in ('instructions', 'issues') else 500
             if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit or '\x00' in value:

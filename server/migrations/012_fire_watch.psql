@@ -1,0 +1,568 @@
+BEGIN;
+
+CREATE TABLE webos_shifts.fire_watch (
+    id uuid PRIMARY KEY, board uuid NOT NULL REFERENCES webos_shifts.staffing_board,
+    opened_by text NOT NULL REFERENCES webos_identity.subject,
+    opened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    authority text NOT NULL REFERENCES webos_identity.subject,
+    location text NOT NULL CHECK(length(btrim(location)) BETWEEN 1 AND 200),
+    instructions text NOT NULL CHECK(length(btrim(instructions)) BETWEEN 1 AND 2000),
+    property_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    property_book text NOT NULL, property_id text NOT NULL,
+    restoration_target uuid NOT NULL REFERENCES webos_field_service.visit_target,
+    restoration_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    restoration_title text NOT NULL,
+    CHECK(opened_by<>authority)
+);
+CREATE TABLE webos_shifts.fire_watch_duty (
+    id uuid PRIMARY KEY, watch uuid NOT NULL REFERENCES webos_shifts.fire_watch,
+    board uuid NOT NULL, edition bigint NOT NULL, shift text NOT NULL,
+    worker text NOT NULL REFERENCES webos_identity.subject, worker_name text NOT NULL,
+    planned_from timestamptz NOT NULL, planned_until timestamptz NOT NULL,
+    assigned_by text NOT NULL REFERENCES webos_identity.subject, assigned_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    previous uuid, voided_by text REFERENCES webos_identity.subject, voided_at timestamptz, void_reason text,
+    arrived_at timestamptz, ended_at timestamptz, ended_by text REFERENCES webos_identity.subject, departure_note text,
+    UNIQUE(watch,id), FOREIGN KEY(board,edition) REFERENCES webos_shifts.staffing_publication,
+    FOREIGN KEY(watch,previous) REFERENCES webos_shifts.fire_watch_duty(watch,id),
+    CHECK(planned_from<planned_until), CHECK(ended_at IS NULL OR arrived_at<=ended_at),
+    CHECK((ended_at IS NULL)=(ended_by IS NULL) AND (ended_at IS NULL)=(departure_note IS NULL)),
+    CHECK((voided_at IS NULL)=(voided_by IS NULL) AND (voided_at IS NULL)=(void_reason IS NULL)),
+    CHECK(voided_at IS NULL OR arrived_at IS NULL)
+);
+CREATE UNIQUE INDEX fire_watch_pending_duty ON webos_shifts.fire_watch_duty(watch)
+    WHERE arrived_at IS NULL AND voided_at IS NULL;
+CREATE UNIQUE INDEX fire_watch_active_duty ON webos_shifts.fire_watch_duty(watch)
+    WHERE arrived_at IS NOT NULL AND ended_at IS NULL;
+CREATE UNIQUE INDEX fire_watch_issued_slot ON webos_shifts.fire_watch_duty(watch,board,shift)
+    WHERE voided_at IS NULL;
+CREATE TABLE webos_shifts.fire_watch_handover (
+    duty uuid PRIMARY KEY REFERENCES webos_shifts.fire_watch_duty,
+    request_id uuid NOT NULL UNIQUE, actor text NOT NULL REFERENCES webos_identity.subject,
+    note text NOT NULL CHECK(length(btrim(note)) BETWEEN 1 AND 2000),
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_shifts.fire_watch_entry (
+    id uuid PRIMARY KEY, duty uuid NOT NULL REFERENCES webos_shifts.fire_watch_duty,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    note text NOT NULL CHECK(length(btrim(note)) BETWEEN 1 AND 2000),
+    entered_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_shifts.fire_watch_request (
+    watch uuid PRIMARY KEY REFERENCES webos_shifts.fire_watch, id uuid NOT NULL UNIQUE,
+    manager text NOT NULL REFERENCES webos_identity.subject, accepted bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    note text NOT NULL CHECK(length(btrim(note)) BETWEEN 1 AND 2000),
+    requested_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_shifts.fire_watch_release (
+    watch uuid PRIMARY KEY REFERENCES webos_shifts.fire_watch_request, id uuid NOT NULL UNIQUE,
+    authority text NOT NULL REFERENCES webos_identity.subject, offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer,
+    release_reference text NOT NULL CHECK(length(btrim(release_reference)) BETWEEN 1 AND 160),
+    note text NOT NULL CHECK(length(btrim(note)) BETWEEN 1 AND 2000), released_at timestamptz NOT NULL
+);
+ALTER TABLE webos_shifts.fire_watch ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.fire_watch_duty ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.fire_watch_handover ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.fire_watch_entry ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.fire_watch_request ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.fire_watch_release ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_shifts.watch_role(w webos_shifts.fire_watch,b webos_shifts.staffing_board,who text)
+RETURNS text LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN w.id IS NULL THEN NULL
+        WHEN webos_shifts.staffing_manager(b,who) THEN 'manager'
+        WHEN who=w.authority AND webos_business.allowed(b.business,b.scope,who,'review') THEN 'authority'
+        WHEN EXISTS(SELECT FROM webos_shifts.fire_watch_duty d WHERE d.watch=w.id AND d.worker=who
+             AND d.voided_at IS NULL AND webos_shifts.staffing_member((SELECT sb FROM webos_shifts.staffing_board sb WHERE sb.id=d.board),who)
+                IS NOT NULL) THEN 'worker' END
+$$;
+
+CREATE FUNCTION webos_shifts.watch_access(watch_id uuid,who text,needed text DEFAULT NULL)
+RETURNS webos_shifts.fire_watch LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE w webos_shifts.fire_watch; b webos_shifts.staffing_board; role_name text;
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO w FROM webos_shifts.fire_watch WHERE id=watch_id;
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=w.board;
+    role_name:=webos_shifts.watch_role(w,b,who);
+    IF role_name IS NULL OR (needed IS NOT NULL AND role_name<>needed) THEN
+        RAISE EXCEPTION 'Fire watch unavailable for this role' USING ERRCODE='42501'; END IF;
+    RETURN w;
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_authorities(b webos_shifts.staffing_board)
+RETURNS TABLE(id text,name text) LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT DISTINCT a.subject,a.username
+    FROM webos_business.appointment ap JOIN webos_identity.account a ON a.subject=ap.person AND NOT a.disabled
+    WHERE (ap.business,ap.duty)=(b.business,'review') AND ap.scope IN (b.scope,b.business) AND ap.until_at IS NULL
+        AND NOT webos_shifts.staffing_manager(b,a.subject) AND webos_files.app_available_to('shifts',a.subject)
+$$;
+
+CREATE FUNCTION webos_shifts.watch_visits(b webos_shifts.staffing_board)
+RETURNS TABLE(id uuid,owner_subject text,item uuid,ordinal bigint,title text,scheduled text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT t.id,t.owner_subject,t.item,f.ordinal,v.title,v.scheduled
+    FROM webos_field_service.visit_target t
+    JOIN webos_field_service.visit_assignment a ON a.target=t.id AND a.business=b.business AND a.revoked_at IS NULL
+    JOIN webos_teams.project p ON (p.business,p.project,p.owner_subject,p.item,p.kind)=(a.business,a.project,t.owner_subject,t.item,'field-service')
+    JOIN webos_field_service.active_project f ON (f.subject,f.id)=(t.owner_subject,t.item)
+    CROSS JOIN LATERAL webos_field_service.read_fields(f.subject,f.id,f.ordinal) AS saved(doc)
+    JOIN LATERAL webos_field_service.saved_visits(saved.doc) v
+        ON (v.branch,v.job,v.visit,v.schedule_digest)=(t.branch,t.job,t.visit,a.schedule_digest)
+    WHERE t.owner_subject=b.owner_subject AND v.ready
+      AND (CASE WHEN t.branch='@primary' THEN saved.doc->'branch'
+                ELSE (SELECT x->'branch' FROM jsonb_array_elements(saved.doc->'branches') x WHERE x#>>'{branch,id}'=t.branch)
+           END)->>'name'=b.site_name
+      AND NOT EXISTS(SELECT FROM webos_field_service.visit_receipt r WHERE r.target=t.id)
+$$;
+
+CREATE FUNCTION webos_shifts.watch_slots(b webos_shifts.staffing_board)
+RETURNS TABLE(board uuid,edition bigint,shift text,name text,person text,starts timestamptz,ends timestamptz)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT sb.id,(issue->>'revision')::bigint,r->>'id',r->>'employee',person.worker,lower(span),upper(span)
+    FROM webos_shifts.staffing_board sb
+    CROSS JOIN LATERAL webos_shifts.staffing_published(sb,NULL) AS published(issue)
+    CROSS JOIN LATERAL jsonb_array_elements(issue->'rows') r
+    JOIN webos_shifts.staffing_person person ON (person.board,person.employee)=(sb.id,r->>'assigneeId')
+    JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(sb.business,person.worker,'worker')
+    CROSS JOIN LATERAL webos_shifts.staffing_span(r,sb.zone) AS scheduled(span)
+    WHERE (sb.business,sb.scope,sb.owner_subject,sb.item,sb.site,sb.zone)=(b.business,b.scope,b.owner_subject,b.item,b.site,b.zone)
+      AND upper(span)>statement_timestamp() AND webos_teams.available_to(person.worker)
+      AND webos_files.app_available_to('shifts',person.worker)
+$$;
+
+CREATE FUNCTION webos_shifts.watch_options(board_id uuid,watch_id uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); b webos_shifts.staffing_board; w webos_shifts.fire_watch;
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    IF watch_id IS NULL THEN
+        SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=board_id;
+        IF b.id IS NULL OR b.owner_subject<>who OR NOT webos_business.owns(b.business,who) THEN
+            RAISE EXCEPTION 'The roster and property owner must register the watch site' USING ERRCODE='42501'; END IF;
+    ELSE
+        w:=webos_shifts.watch_access(watch_id,who,'manager');
+        SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=w.board;
+    END IF;
+    RETURN jsonb_build_object('zone',b.zone,'site',b.site_name,
+        'properties',CASE WHEN watch_id IS NULL THEN webos_shifts.patrol_options(b.id,'property-management',project_id,expected) END,
+        'visits',CASE WHEN watch_id IS NULL THEN (SELECT coalesce(jsonb_agg(
+            jsonb_build_object('id',id,'title',title,'date',scheduled,'revision',item::text||'.'||ordinal) ORDER BY scheduled,title),'[]')
+            FROM webos_shifts.watch_visits(b)) END,
+        'authorities',CASE WHEN watch_id IS NULL THEN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',id,'name',name)
+            ORDER BY name),'[]') FROM webos_shifts.watch_authorities(b)) END,
+        'slots',(SELECT coalesce(jsonb_agg(jsonb_build_object('board',s.board,'version',s.edition,'shift',s.shift,'name',s.name,
+            'starts',s.starts,'ends',s.ends) ORDER BY s.starts,s.name),'[]') FROM webos_shifts.watch_slots(b) s
+            WHERE s.person IS DISTINCT FROM w.authority AND NOT EXISTS(SELECT FROM webos_shifts.fire_watch_duty d
+                WHERE d.watch=w.id AND d.voided_at IS NULL AND ((d.board,d.shift)=(s.board,s.shift)
+                    OR d.arrived_at IS NOT NULL AND d.ended_at IS NULL AND d.worker=s.person))));
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_start(target uuid,board_id uuid,property_project uuid,expected text,property_book_key text,
+    property_key text,restoration uuid,field_expected text,authority_id text,area text,instructions text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); b webos_shifts.staffing_board; prior webos_shifts.fire_watch;
+    pr webos_files.current_app_project; fs record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=board_id;
+    IF b.id IS NULL OR b.owner_subject<>who OR NOT webos_business.owns(b.business,who) THEN
+        RAISE EXCEPTION 'The roster and property owner must register the watch site' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_shifts.fire_watch WHERE id=target;
+    IF FOUND THEN
+        IF (prior.board,prior.opened_by,prior.property_book,prior.property_id,prior.restoration_target,prior.authority,prior.location,prior.instructions)
+            IS DISTINCT FROM (board_id,who,property_book_key,property_key,restoration,authority_id,btrim(area),btrim(instructions))
+            OR NOT EXISTS(SELECT FROM webos_exchange.revision_info WHERE revision=prior.property_source
+                          AND id=property_project AND token=expected)
+            OR NOT EXISTS(SELECT FROM webos_exchange.revision_info WHERE revision=prior.restoration_source AND token=field_expected) THEN
+            RAISE EXCEPTION 'That fire watch reference already exists' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_shifts.watch_authorities(b) a WHERE a.id=authority_id) THEN
+        RAISE EXCEPTION 'Choose an independent reviewer appointed for this site' USING ERRCODE='42501'; END IF;
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(webos_shifts.patrol_options(b.id,'property-management',property_project,expected)) x
+        WHERE x->'id'=jsonb_build_array(property_book_key,property_key)) THEN
+        RAISE EXCEPTION 'Choose the saved property for this site' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO fs FROM webos_shifts.watch_visits(b) WHERE id=restoration AND item::text||'.'||ordinal=field_expected;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the current assigned restoration visit for this site' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_shifts.fire_watch w WHERE w.restoration_target=restoration
+        AND NOT EXISTS(SELECT FROM webos_shifts.fire_watch_release r WHERE r.watch=w.id)) THEN
+        RAISE EXCEPTION 'This restoration visit is already on an active watch' USING ERRCODE='WF409'; END IF;
+    pr:=webos_shifts.patrol_project(who,property_project,'property-management/1-json-1',expected);
+    INSERT INTO webos_shifts.fire_watch(id,board,opened_by,authority,location,instructions,property_source,property_book,property_id,
+        restoration_target,restoration_source,restoration_title)
+    VALUES(target,b.id,who,authority_id,btrim(area),btrim(instructions),webos_exchange.reference(who,pr.id,pr.ordinal),
+        property_book_key,property_key,restoration,webos_exchange.reference(fs.owner_subject,fs.item,fs.ordinal),fs.title);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_require_live(watch_id uuid) RETURNS void
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_shifts.fire_watch_release WHERE watch=watch_id) THEN
+        RAISE EXCEPTION 'The designated authority has released this watch' USING ERRCODE='WF409'; END IF;
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_assign(watch_id uuid,target uuid,board_id uuid,version_no bigint,shift_key text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); w webos_shifts.fire_watch; b webos_shifts.staffing_board;
+    prior webos_shifts.fire_watch_duty; outgoing webos_shifts.fire_watch_duty; slot record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    w:=webos_shifts.watch_access(watch_id,who,'manager');
+    SELECT * INTO prior FROM webos_shifts.fire_watch_duty d WHERE d.id=target;
+    IF FOUND THEN
+        IF (prior.watch,prior.assigned_by,prior.board,prior.edition,prior.shift) IS DISTINCT FROM
+            (watch_id,who,board_id,version_no,shift_key) THEN
+            RAISE EXCEPTION 'That assignment reference already exists' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    PERFORM webos_shifts.watch_require_live(w.id);
+    SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=w.board;
+    SELECT * INTO slot FROM webos_shifts.watch_slots(b) s WHERE (s.board,s.edition,s.shift)=(board_id,version_no,shift_key);
+    IF NOT FOUND OR slot.person=w.authority THEN
+        RAISE EXCEPTION 'Choose a current published watch shift for an eligible worker' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO outgoing FROM webos_shifts.fire_watch_duty d
+        WHERE d.watch=w.id AND d.arrived_at IS NOT NULL ORDER BY d.arrived_at DESC LIMIT 1;
+    IF slot.person=outgoing.worker AND outgoing.ended_at IS NULL THEN
+        RAISE EXCEPTION 'Choose a different person for relief' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_shifts.fire_watch_duty(id,watch,board,edition,shift,worker,worker_name,planned_from,planned_until,assigned_by,previous)
+        VALUES(target,w.id,slot.board,slot.edition,slot.shift,slot.person,slot.name,slot.starts,slot.ends,who,outgoing.id);
+    RETURN jsonb_build_object('id',target);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'This shift is already assigned or another worker is awaiting arrival' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_handover(watch_id uuid,duty_id uuid,target uuid,note text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); w webos_shifts.fire_watch; incoming webos_shifts.fire_watch_duty;
+    outgoing webos_shifts.fire_watch_duty; prior webos_shifts.fire_watch_handover;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    w:=webos_shifts.watch_access(watch_id,who);
+    SELECT * INTO incoming FROM webos_shifts.fire_watch_duty d WHERE (d.watch,d.id)=(w.id,duty_id);
+    SELECT * INTO outgoing FROM webos_shifts.fire_watch_duty d WHERE d.id=incoming.previous;
+    IF outgoing.id IS NULL OR (outgoing.worker<>who AND NOT (outgoing.ended_at IS NOT NULL AND
+            webos_shifts.watch_role(w,(SELECT b FROM webos_shifts.staffing_board b WHERE b.id=w.board),who)='manager')) THEN
+        RAISE EXCEPTION 'The outgoing worker must sign the handover' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_shifts.fire_watch_handover h WHERE h.duty=incoming.id;
+    IF FOUND THEN
+        IF (prior.actor,prior.note) IS DISTINCT FROM (who,btrim(note)) THEN
+            RAISE EXCEPTION 'This handover already has a signed note' USING ERRCODE='WF409'; END IF;
+    ELSE
+        PERFORM webos_shifts.watch_require_live(w.id);
+        IF incoming.arrived_at IS NOT NULL OR incoming.voided_at IS NOT NULL THEN
+            RAISE EXCEPTION 'This assignment is no longer awaiting handover' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_shifts.fire_watch_handover(duty,request_id,actor,note) VALUES(incoming.id,target,who,btrim(note))
+            RETURNING * INTO prior;
+    END IF;
+    RETURN jsonb_build_object('id',prior.request_id,'signedAt',prior.signed_at);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'That handover reference already exists' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_arrive(watch_id uuid,duty_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); w webos_shifts.fire_watch; d webos_shifts.fire_watch_duty;
+    b webos_shifts.staffing_board; stamp timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    w:=webos_shifts.watch_access(watch_id,who,'worker');
+    SELECT * INTO d FROM webos_shifts.fire_watch_duty a WHERE (a.watch,a.id,a.worker)=(w.id,duty_id,who);
+    IF d.id IS NULL THEN RAISE EXCEPTION 'This watch shift is assigned to another person' USING ERRCODE='42501'; END IF;
+    IF d.arrived_at IS NOT NULL THEN RETURN jsonb_build_object('id',d.id,'arrivedAt',d.arrived_at); END IF;
+    PERFORM webos_shifts.watch_require_live(w.id);
+    SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=w.board;
+    stamp:=clock_timestamp();
+    IF d.voided_at IS NOT NULL OR stamp<d.planned_from OR stamp>=d.planned_until
+        OR NOT EXISTS(SELECT FROM webos_shifts.watch_slots(b) s
+            WHERE (s.board,s.shift,s.person,s.starts,s.ends)=(d.board,d.shift,who,d.planned_from,d.planned_until)) THEN
+        RAISE EXCEPTION 'Check in during the assigned watch shift using the current published roster' USING ERRCODE='WF409'; END IF;
+    IF d.previous IS NOT NULL AND NOT EXISTS(SELECT FROM webos_shifts.fire_watch_handover h WHERE h.duty=d.id) THEN
+        RAISE EXCEPTION 'Read the signed handover before accepting relief' USING ERRCODE='WF409'; END IF;
+    UPDATE webos_shifts.fire_watch_duty SET ended_at=stamp,ended_by=who,departure_note='Coverage transferred at accepted handover'
+        WHERE id=d.previous AND ended_at IS NULL;
+    UPDATE webos_shifts.fire_watch_duty SET arrived_at=stamp WHERE id=d.id;
+    RETURN jsonb_build_object('id',d.id,'arrivedAt',stamp);
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_end_duty(watch_id uuid,duty_id uuid,action text,note text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); w webos_shifts.fire_watch; d webos_shifts.fire_watch_duty;
+    role_name text; stamp timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    w:=webos_shifts.watch_access(watch_id,who);
+    role_name:=webos_shifts.watch_role(w,(SELECT b FROM webos_shifts.staffing_board b WHERE b.id=w.board),who);
+    SELECT * INTO d FROM webos_shifts.fire_watch_duty a WHERE (a.watch,a.id)=(w.id,duty_id);
+    IF d.id IS NULL OR NOT (role_name='manager' OR (action='leave' AND d.worker=who AND role_name='worker')) THEN
+        RAISE EXCEPTION 'The manager or assigned worker must sign this departure' USING ERRCODE='42501'; END IF;
+    IF action='cancel' AND d.voided_at IS NOT NULL AND (d.voided_by,d.void_reason)=(who,btrim(note)) THEN
+        RETURN jsonb_build_object('at',d.voided_at);
+    END IF;
+    IF action='leave' AND d.ended_at IS NOT NULL AND (d.ended_by,d.departure_note)=(who,btrim(note)) THEN
+        RETURN jsonb_build_object('at',d.ended_at);
+    END IF;
+    PERFORM webos_shifts.watch_require_live(w.id);
+    stamp:=clock_timestamp();
+    IF action='cancel' AND d.arrived_at IS NULL AND d.voided_at IS NULL THEN
+        UPDATE webos_shifts.fire_watch_duty SET voided_at=stamp,voided_by=who,void_reason=btrim(note) WHERE id=d.id;
+    ELSIF action='leave' AND d.arrived_at IS NOT NULL AND d.ended_at IS NULL THEN
+        UPDATE webos_shifts.fire_watch_duty SET ended_at=stamp,ended_by=who,departure_note=btrim(note) WHERE id=d.id;
+    ELSE
+        RAISE EXCEPTION 'This duty cannot be changed in its current state' USING ERRCODE='WF409';
+    END IF;
+    RETURN jsonb_build_object('at',stamp);
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_entry(watch_id uuid,duty_id uuid,target uuid,note text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); w webos_shifts.fire_watch; prior webos_shifts.fire_watch_entry;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    w:=webos_shifts.watch_access(watch_id,who,'worker');
+    IF NOT EXISTS(SELECT FROM webos_shifts.fire_watch_duty d WHERE (d.watch,d.id,d.worker)=(w.id,duty_id,who)) THEN
+        RAISE EXCEPTION 'This watch shift is assigned to another person' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_shifts.fire_watch_entry e WHERE e.id=target;
+    IF FOUND THEN
+        IF (prior.duty,prior.actor,prior.note) IS DISTINCT FROM (duty_id,who,btrim(note)) THEN
+            RAISE EXCEPTION 'That log reference already exists' USING ERRCODE='WF409'; END IF;
+    ELSE
+        PERFORM webos_shifts.watch_require_live(w.id);
+        IF NOT EXISTS(SELECT FROM webos_shifts.fire_watch_duty d WHERE d.id=duty_id AND d.arrived_at IS NOT NULL AND d.ended_at IS NULL) THEN
+            RAISE EXCEPTION 'Check in before signing the on-site log' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_shifts.fire_watch_entry(id,duty,actor,note) VALUES(target,duty_id,who,btrim(note)) RETURNING * INTO prior;
+    END IF;
+    RETURN jsonb_build_object('id',target,'at',prior.entered_at);
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_ready(watch_id uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_shifts.fire_watch_duty d JOIN webos_shifts.staffing_board b ON b.id=d.board
+        WHERE d.watch=watch_id AND d.arrived_at IS NOT NULL AND d.ended_at IS NULL
+        AND webos_shifts.staffing_member(b,d.worker) IS NOT NULL AND webos_teams.available_to(d.worker)
+        AND EXISTS(SELECT FROM webos_shifts.fire_watch_entry e WHERE e.duty=d.id))
+       AND NOT EXISTS(SELECT FROM webos_shifts.fire_watch_duty d WHERE d.watch=watch_id AND d.arrived_at IS NULL AND d.voided_at IS NULL)
+$$;
+
+CREATE FUNCTION webos_shifts.watch_request(watch_id uuid,target uuid,note text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); w webos_shifts.fire_watch; prior webos_shifts.fire_watch_request;
+    b webos_shifts.staffing_board; evidence bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    w:=webos_shifts.watch_access(watch_id,who,'manager');
+    SELECT * INTO prior FROM webos_shifts.fire_watch_request q WHERE q.watch=w.id;
+    IF FOUND THEN
+        IF (prior.manager,prior.note) IS DISTINCT FROM (who,btrim(note)) THEN
+            RAISE EXCEPTION 'A signed release request already exists for this watch' USING ERRCODE='WF409'; END IF;
+    ELSE
+        PERFORM webos_shifts.watch_require_live(w.id);
+        SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=w.board;
+        SELECT r.accepted INTO evidence FROM webos_field_service.visit_receipt r
+            JOIN webos_field_service.visit_assignment a ON (a.target,a.id)=(r.target,r.assignment)
+            WHERE r.target=w.restoration_target AND a.business=b.business;
+        IF evidence IS NULL THEN RAISE EXCEPTION 'The linked Field Service visit needs a signed restoration record' USING ERRCODE='WF409'; END IF;
+        IF NOT webos_shifts.watch_ready(w.id) THEN
+            RAISE EXCEPTION 'Resolve any pending relief and record an on-site observation before requesting release' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_shifts.fire_watch_request(watch,id,manager,accepted,note)
+            VALUES(w.id,target,who,evidence,btrim(note)) RETURNING * INTO prior;
+    END IF;
+    RETURN jsonb_build_object('id',prior.id,'requestedAt',prior.requested_at,
+        'restorationRevision',(SELECT token FROM webos_exchange.revision_info WHERE revision=prior.accepted));
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'That release request reference already exists' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_gaps(w webos_shifts.fire_watch,through timestamptz) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH spans AS (
+        SELECT d.arrived_at AS begins,coalesce(d.ended_at,through) AS ends
+        FROM webos_shifts.fire_watch_duty d WHERE d.watch=w.id AND d.arrived_at IS NOT NULL
+    ), gaps AS (
+        SELECT lag(ends,1,w.opened_at) OVER (ORDER BY begins) AS starts,begins AS ends FROM spans
+        UNION ALL SELECT coalesce(max(ends),w.opened_at),through FROM spans
+    )
+    SELECT coalesce(jsonb_agg(jsonb_build_object('starts',starts,'ends',ends,
+        'seconds',floor(extract(epoch FROM ends-starts))) ORDER BY starts),'[]') FROM gaps WHERE starts<ends
+$$;
+
+CREATE FUNCTION webos_shifts.watch_release_csv(w webos_shifts.fire_watch,b webos_shifts.staffing_board,q webos_shifts.fire_watch_request,
+    who text,stamp timestamptz,release_reference text,note text) RETURNS bytea
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH rows AS (
+        SELECT 0 AS section, w.opened_at AS moment, ''::text AS tie, ARRAY['Record','Name','Start or time','End',
+            'Actor','Detail','Reference'] AS cells
+        UNION ALL SELECT 1,w.opened_at,w.id::text,ARRAY['Fire watch',b.site_name,w.opened_at::text,stamp::text,owner.username,
+            w.location||' · '||b.zone||' · '||w.instructions,w.id::text]
+            FROM webos_identity.account owner WHERE owner.subject=w.opened_by
+        UNION ALL SELECT 2,w.opened_at,'1',ARRAY['Property',b.site_name,NULL,NULL,NULL,w.property_book||' / '||w.property_id,source.token]
+            FROM webos_exchange.revision_info source WHERE source.revision=w.property_source
+        UNION ALL SELECT 2,w.opened_at,'2',ARRAY['Restoration visit',w.restoration_title,NULL,NULL,author.username,
+            'Original revision '||original.token||' · Visit '||w.restoration_target,source.token]
+            FROM webos_exchange.revision_info source JOIN webos_files.revision rev
+            ON (rev.subject,rev.id,rev.ordinal)=(source.subject,source.id,source.ordinal)
+            JOIN webos_identity.account author ON author.subject=rev.actor
+            CROSS JOIN webos_exchange.revision_info original
+            WHERE (source.revision,original.revision)=(q.accepted,w.restoration_source)
+        UNION ALL SELECT 3,d.assigned_at,d.id::text,ARRAY['Scheduled duty',d.worker_name,d.planned_from::text,d.planned_until::text,
+            author.username,CASE WHEN d.voided_at IS NOT NULL THEN 'Canceled at '||d.voided_at||' by '||voider.username||' · '||d.void_reason
+                ELSE 'Published roster '||d.board||' revision '||d.edition END,d.id::text]
+            FROM webos_shifts.fire_watch_duty d JOIN webos_identity.account author ON author.subject=d.assigned_by
+            LEFT JOIN webos_identity.account voider ON voider.subject=d.voided_by WHERE d.watch=w.id
+        UNION ALL SELECT 4,d.arrived_at,d.id::text,ARRAY['Actual coverage',d.worker_name,d.arrived_at::text,d.ended_at::text,
+            attender.username,d.departure_note||' · End recorded by '||ender.username,d.id::text]
+            FROM webos_shifts.fire_watch_duty d JOIN webos_identity.account attender ON attender.subject=d.worker
+            LEFT JOIN webos_identity.account ender ON ender.subject=d.ended_by WHERE d.watch=w.id AND d.arrived_at IS NOT NULL
+        UNION ALL SELECT 4,(gap->>'starts')::timestamptz,'',ARRAY['Coverage gap',w.location,gap->>'starts',gap->>'ends',NULL,
+            (gap->>'seconds')||' seconds','']
+            FROM jsonb_array_elements(webos_shifts.watch_gaps(w,stamp)) gap
+        UNION ALL SELECT 5,h.signed_at,h.request_id::text,ARRAY['Handover',d.worker_name,h.signed_at::text,d.arrived_at::text,author.username,
+            h.note,h.request_id::text]
+            FROM webos_shifts.fire_watch_handover h JOIN webos_shifts.fire_watch_duty d ON d.id=h.duty
+            JOIN webos_identity.account author ON author.subject=h.actor WHERE d.watch=w.id
+        UNION ALL SELECT 6,e.entered_at,e.id::text,ARRAY['On-site log',d.worker_name,e.entered_at::text,NULL,author.username,e.note,e.id::text]
+            FROM webos_shifts.fire_watch_entry e JOIN webos_shifts.fire_watch_duty d ON d.id=e.duty
+            JOIN webos_identity.account author ON author.subject=e.actor WHERE d.watch=w.id
+        UNION ALL SELECT 7,q.requested_at,q.id::text,ARRAY['Release request',b.site_name,q.requested_at::text,NULL,author.username,q.note,q.id::text]
+            FROM webos_identity.account author WHERE author.subject=q.manager
+        UNION ALL SELECT 8,stamp,release_reference,ARRAY['Authorized release',b.site_name,stamp::text,NULL,author.username,btrim(note),btrim(release_reference)]
+            FROM webos_identity.account author WHERE author.subject=who
+    )
+    SELECT convert_to(string_agg(line.value,E'\r\n' ORDER BY rows.section,rows.moment,rows.tie)||E'\r\n','UTF8')
+    FROM rows CROSS JOIN LATERAL (
+        SELECT string_agg(webos_property.vacant_csv_cell(cell),',' ORDER BY n) AS value
+        FROM unnest(rows.cells) WITH ORDINALITY c(cell,n)
+    ) line
+$$;
+
+CREATE FUNCTION webos_shifts.watch_release(watch_id uuid,target uuid,authorization_ref text,note text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); w webos_shifts.fire_watch; b webos_shifts.staffing_board;
+    q webos_shifts.fire_watch_request; prior webos_shifts.fire_watch_release;
+    stamp timestamptz; content bytea; envelope uuid; filename text; original_key text:='fire-watch/'||watch_id;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    w:=webos_shifts.watch_access(watch_id,who,'authority');
+    SELECT * INTO prior FROM webos_shifts.fire_watch_release f WHERE f.watch=w.id;
+    IF FOUND THEN
+        IF (prior.authority,prior.release_reference,prior.note) IS DISTINCT FROM (who,btrim(authorization_ref),btrim(note)) THEN
+            RAISE EXCEPTION 'The release authorization is already signed' USING ERRCODE='WF409'; END IF;
+        RETURN webos_exchange.receipt(prior.offer);
+    END IF;
+    SELECT * INTO q FROM webos_shifts.fire_watch_request r WHERE r.watch=w.id;
+    IF NOT FOUND OR NOT webos_shifts.watch_ready(w.id) THEN
+        RAISE EXCEPTION 'An eligible release request and active coverage are required' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=w.board;
+    IF NOT webos_shifts.staffing_manager(b,q.manager) OR NOT webos_teams.available_to(q.manager) THEN
+        RAISE EXCEPTION 'The requesting site manager is unavailable' USING ERRCODE='WF409'; END IF;
+    stamp:=clock_timestamp();
+    UPDATE webos_shifts.fire_watch_duty SET ended_at=stamp,ended_by=who,departure_note='Coverage ended at authorized release'
+        WHERE watch=w.id AND arrived_at IS NOT NULL AND ended_at IS NULL;
+    content:=webos_shifts.watch_release_csv(w,b,q,who,stamp,authorization_ref,note);
+    filename:='Fire watch '||(w.opened_at AT TIME ZONE b.zone)::date||' '||left(w.id::text,8)||'.csv';
+    INSERT INTO webos_files.content(bytes) VALUES(content) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_exchange.original VALUES(q.accepted,original_key,encode(sha256(content),'hex'));
+    INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+        VALUES('fire-watch',who,q.manager,target,q.accepted,left('Released fire watch · '||b.site_name,160)) RETURNING id INTO envelope;
+    INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key)
+        VALUES(envelope,1,filename,q.accepted,original_key);
+    INSERT INTO webos_shifts.fire_watch_release(watch,id,authority,offer,release_reference,note,released_at)
+        VALUES(w.id,target,who,envelope,btrim(authorization_ref),btrim(note),stamp);
+    RETURN webos_exchange.receipt(envelope);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'That release reference already exists' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_receive(watch_id uuid,folder text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); w webos_shifts.fire_watch; envelope uuid; report jsonb;
+BEGIN
+    w:=webos_shifts.watch_access(watch_id,who,'manager');
+    SELECT f.offer INTO envelope FROM webos_shifts.fire_watch_release f
+    JOIN webos_shifts.fire_watch_request q USING(watch) WHERE (f.watch,q.manager)=(w.id,who);
+    IF envelope IS NULL THEN RAISE EXCEPTION 'The released report is addressed to the requesting site manager' USING ERRCODE='42501'; END IF;
+    report:=webos_exchange.receipt(envelope);
+    RETURN webos_exchange.receive('fire-watch',envelope,report->>'manifestSHA256',folder);
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    RETURN jsonb_build_object('boards',(
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'site',b.site_name,'business',t.name,'week',b.week)
+            ORDER BY b.week DESC,b.site_name),'[]')
+        FROM webos_shifts.staffing_board b JOIN webos_teams.business t ON t.id=b.business
+        WHERE b.owner_subject=who AND webos_business.owns(b.business,who)),
+        'watches',(
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',w.id,'site',b.site_name,'location',w.location,'business',t.name,
+            'opened',w.opened_at,'zone',b.zone,'released',r.released_at) ORDER BY w.opened_at DESC),'[]')
+        FROM webos_shifts.fire_watch w JOIN webos_shifts.staffing_board b ON b.id=w.board
+        JOIN webos_teams.business t ON t.id=b.business LEFT JOIN webos_shifts.fire_watch_release r ON r.watch=w.id
+        WHERE webos_shifts.watch_role(w,b,who) IS NOT NULL));
+END $$;
+
+CREATE FUNCTION webos_shifts.watch_open(watch_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); w webos_shifts.fire_watch; b webos_shifts.staffing_board;
+    q webos_shifts.fire_watch_request; r webos_shifts.fire_watch_release; role_name text; restoration record;
+    authority_name text; stamp timestamptz:=statement_timestamp();
+BEGIN
+    w:=webos_shifts.watch_access(watch_id,who);
+    SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=w.board;
+    role_name:=webos_shifts.watch_role(w,b,who);
+    SELECT username INTO authority_name FROM webos_identity.account WHERE subject=w.authority;
+    SELECT * INTO q FROM webos_shifts.fire_watch_request x WHERE x.watch=w.id;
+    SELECT * INTO r FROM webos_shifts.fire_watch_release x WHERE x.watch=w.id;
+    SELECT rv.token,actor.username AS technician INTO restoration FROM webos_field_service.visit_receipt receipt
+    JOIN webos_field_service.visit_assignment a ON (a.target,a.id)=(receipt.target,receipt.assignment)
+    JOIN webos_exchange.revision_info rv ON rv.revision=receipt.accepted
+    JOIN webos_identity.account actor ON actor.subject=a.worker WHERE receipt.target=w.restoration_target AND a.business=b.business;
+    RETURN jsonb_build_object('id',w.id,'site',b.site_name,'zone',b.zone,'role',role_name,
+        'location',w.location,'instructions',w.instructions,'opened',w.opened_at,'authority',authority_name,
+        'propertyRevision',(SELECT token FROM webos_exchange.revision_info WHERE revision=w.property_source),
+        'restorationTitle',w.restoration_title,'restorationRevision',restoration.token,'technician',restoration.technician,
+        'requestAt',q.requested_at,'requestNote',q.note,'releasedAt',r.released_at,'releaseNote',r.note,'authorization',r.release_reference,
+        'ready',webos_shifts.watch_ready(w.id),
+        'report',CASE WHEN q.manager=who AND r.offer IS NOT NULL THEN webos_exchange.receipt(r.offer) END,
+        'gaps',webos_shifts.watch_gaps(w,coalesce(r.released_at,stamp)),
+        'duties',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',d.id,'name',d.worker_name,'mine',d.worker=who,
+            'plannedFrom',d.planned_from,'plannedUntil',d.planned_until,'previous',d.previous,
+            'arrived',d.arrived_at,'ended',d.ended_at,'departure',d.departure_note,'canceled',d.voided_at,'cancelReason',d.void_reason,
+            'handover',h.note,'handoverAt',h.signed_at,'handoverBy',signed.username,
+            'canHandover',d.previous IS NOT NULL AND h.duty IS NULL AND d.voided_at IS NULL AND d.arrived_at IS NULL
+                AND (outgoing.worker=who OR (role_name='manager' AND outgoing.ended_at IS NOT NULL)),
+            'canArrive',d.worker=who AND d.voided_at IS NULL AND d.arrived_at IS NULL AND d.planned_from<=stamp AND stamp<d.planned_until
+                AND (d.previous IS NULL OR h.duty IS NOT NULL)) ORDER BY d.assigned_at),'[]')
+            FROM webos_shifts.fire_watch_duty d LEFT JOIN webos_shifts.fire_watch_duty outgoing ON outgoing.id=d.previous
+            LEFT JOIN webos_shifts.fire_watch_handover h ON h.duty=d.id LEFT JOIN webos_identity.account signed ON signed.subject=h.actor
+            WHERE d.watch=w.id),
+        'entries',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',e.id,'name',d.worker_name,'note',e.note,
+            'at',e.entered_at) ORDER BY e.entered_at,e.id),'[]')
+            FROM webos_shifts.fire_watch_entry e JOIN webos_shifts.fire_watch_duty d ON d.id=e.duty WHERE d.watch=w.id));
+END $$;
+
+REVOKE ALL ON FUNCTION webos_shifts.watch_role(webos_shifts.fire_watch,webos_shifts.staffing_board,text),
+    webos_shifts.watch_access(uuid,text,text),webos_shifts.watch_authorities(webos_shifts.staffing_board),
+    webos_shifts.watch_visits(webos_shifts.staffing_board),webos_shifts.watch_slots(webos_shifts.staffing_board),
+    webos_shifts.watch_require_live(uuid),webos_shifts.watch_ready(uuid),webos_shifts.watch_gaps(webos_shifts.fire_watch,timestamptz),
+    webos_shifts.watch_release_csv(webos_shifts.fire_watch,webos_shifts.staffing_board,webos_shifts.fire_watch_request,text,timestamptz,text,text)
+FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_shifts.watch_options(uuid,uuid,uuid,text),
+    webos_shifts.watch_start(uuid,uuid,uuid,text,text,text,uuid,text,text,text,text),
+    webos_shifts.watch_assign(uuid,uuid,uuid,bigint,text),webos_shifts.watch_handover(uuid,uuid,uuid,text),
+    webos_shifts.watch_arrive(uuid,uuid),webos_shifts.watch_end_duty(uuid,uuid,text,text),webos_shifts.watch_entry(uuid,uuid,uuid,text),
+    webos_shifts.watch_request(uuid,uuid,text),webos_shifts.watch_release(uuid,uuid,text,text),webos_shifts.watch_receive(uuid,text[]),
+    webos_shifts.watch_list(),webos_shifts.watch_open(uuid)
+FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_shifts.watch_options(uuid,uuid,uuid,text),
+    webos_shifts.watch_start(uuid,uuid,uuid,text,text,text,uuid,text,text,text,text),
+    webos_shifts.watch_assign(uuid,uuid,uuid,bigint,text),webos_shifts.watch_handover(uuid,uuid,uuid,text),
+    webos_shifts.watch_arrive(uuid,uuid),webos_shifts.watch_end_duty(uuid,uuid,text,text),webos_shifts.watch_entry(uuid,uuid,uuid,text),
+    webos_shifts.watch_request(uuid,uuid,text),webos_shifts.watch_release(uuid,uuid,text,text),webos_shifts.watch_receive(uuid,text[]),
+    webos_shifts.watch_list(),webos_shifts.watch_open(uuid)
+TO :"files_role";
+
+COMMIT;

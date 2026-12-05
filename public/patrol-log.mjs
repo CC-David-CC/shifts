@@ -1,62 +1,4 @@
-const title = 'Patrol log';
-
-function node(tag, value) {
-  const element = document.createElement(tag);
-  if (value != null) element.textContent = value;
-  return element;
-}
-
-function button(label, action) {
-  const element = node('button', label);
-  element.type = 'button';
-  element.onclick = action;
-  return element;
-}
-
-function field(label, control) {
-  const element = node('label', label);
-  element.className = 'staff-field';
-  element.append(control);
-  return element;
-}
-
-function input(type, limit) {
-  const element = node(type === 'textarea' ? 'textarea' : 'input');
-  if (type !== 'textarea') element.type = type;
-  if (limit) element.maxLength = limit;
-  element.required = true;
-  return element;
-}
-
-function select(rows, label) {
-  const element = node('select');
-  element.required = true;
-  element.add(new Option('Choose an option', ''));
-  rows.forEach((row, index) => element.add(new Option(label(row), String(index))));
-  return element;
-}
-
-function form(label, children, action) {
-  const element = node('form');
-  element.append(...children, node('button', label));
-  element.onsubmit = event => {
-    event.preventDefault();
-    action();
-  };
-  return element;
-}
-
-function article(label, ...children) {
-  const element = node('article');
-  element.append(node('h4', label), ...children);
-  return element;
-}
-
-function time(value, zone) {
-  return new Intl.DateTimeFormat(undefined, {
-    timeZone:zone, year:'numeric', month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23',
-  }).format(new Date(value));
-}
+import {node, button, field, input, select, form, article, time, installSiteLog} from './site-log-ui.mjs';
 
 function localInput(value, zone) {
   const parts = new Intl.DateTimeFormat('en-GB', {
@@ -67,69 +9,9 @@ function localInput(value, zone) {
 }
 
 export function installPatrolLog(studio, context, signal, host) {
-  const launch = button(title, open);
-  studio.element.querySelector('.binary-studio-tools').append(launch);
-
-  function open() {
-    if (!context.valid() || signal.aborted || studio.element.querySelector('dialog[open]')) return;
-    const dialog = node('dialog'), header = node('header'), top = node('div');
-    const status = node('p'), body = node('section');
-    dialog.className = 'binary-studio-staff';
-    dialog.setAttribute('aria-label', title);
-    status.setAttribute('role', 'status');
-    const close = () => { if (dialog.open) dialog.close(); };
-    top.append(node('h2', title), button('Close', close));
-    header.append(top, status);
-    dialog.append(header, body);
-    studio.element.append(dialog);
-    dialog.showModal();
-    signal.addEventListener('abort', close, {once:true});
-    dialog.addEventListener('close', () => {
-      signal.removeEventListener('abort', close);
-      dialog.remove();
-      if (!signal.aborted) launch.focus();
-    }, {once:true});
-
-    const targets = new Map();
-    function current() {
-      if (!dialog.open || signal.aborted || !context.valid()) {
-        throw new DOMException('Patrol log closed.', 'AbortError');
-      }
-    }
-    async function call(command, fields = {}) {
-      current();
-      const result = await context.files.request('patrol-' + command, {resource:'shifts', ...fields});
-      current();
-      return result;
-    }
-    function signed(command, fields) {
-      const key = JSON.stringify([command, fields]);
-      if (!targets.has(key)) targets.set(key, crypto.randomUUID());
-      return call(command, {...fields,target:targets.get(key)});
-    }
-    async function run(task) {
-      if (body.inert || !dialog.open) return;
-      body.inert = true;
-      status.textContent = '';
-      try { await task(); }
-      catch (error) {
-        if (dialog.open && error.name !== 'AbortError') status.textContent = error.message;
-      } finally { body.inert = false; }
-    }
+  installSiteLog(studio, context, signal, 'Patrol log', 'patrol-', ({body,status,close,current,call,signed,run,projects}) => {
     function back() {
       return button('All patrol logs', () => run(directory));
-    }
-
-    async function projects(resource) {
-      const rows = [];
-      let after = null;
-      do {
-        const page = await context.files.request('project-list', {resource,after});
-        current();
-        rows.push(...page.projects);
-        after = page.next;
-      } while (after);
-      return rows;
     }
 
     async function directory() {
@@ -300,7 +182,7 @@ export function installPatrolLog(studio, context, signal, host) {
 
       if (data.report?.acceptedAt) {
         report.append(node('p', data.report.acceptedFiles[0].name + ' · Saved to Files'),
-          button('Open Files', () => { dialog.close(); host.desktop.launch('files'); }));
+          button('Open Files', () => { close(); host.desktop.launch('files'); }));
       } else if (data.report) report.append(button('Save approved report to Files', () => run(async () => {
         const folder = await host.storage.pickWorkspaceFile({foldersOnly:true,signal});
         current();
@@ -312,5 +194,5 @@ export function installPatrolLog(studio, context, signal, host) {
       body.append(report);
     }
     run(directory);
-  }
+  });
 }
