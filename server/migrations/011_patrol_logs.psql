@@ -130,14 +130,14 @@ BEGIN
         FROM webos_helpdesk.repair_books(doc) book CROSS JOIN LATERAL jsonb_array_elements(doc#>(book.path||'properties'::text)) r
         WHERE lower(r->>'name')=lower(b.site_name) AND coalesce((r->>'active')::boolean,true));
     END IF;
-    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',jsonb_build_array(book.id,c->>'id',site->>'id'),
-        'label',concat_ws(' · ',coalesce(c->>'company',c->>'name',c->>'id'),coalesce(site->>'name',site->>'id')))
-        ORDER BY c->>'company',site->>'name'),'[]')
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',jsonb_build_array(book.id,c->>'id',location_entry->>'id'),
+        'label',concat_ws(' · ',coalesce(c->>'company',c->>'name',c->>'id'),coalesce(location_entry->>'name',location_entry->>'id')))
+        ORDER BY c->>'company',location_entry->>'name'),'[]')
     FROM webos_shifts.patrol_field_books(doc) book
     CROSS JOIN LATERAL jsonb_array_elements(doc#>(book.path||'clients'::text)) c
-    CROSS JOIN LATERAL jsonb_array_elements(c->'properties') site
+    CROSS JOIN LATERAL jsonb_array_elements(c->'properties') AS location(location_entry)
     WHERE lower(book.site)=lower(b.site_name) AND NOT coalesce((c->>'archived')::boolean,false)
-        AND nullif(site->>'id','') IS NOT NULL);
+        AND nullif(location_entry->>'id','') IS NOT NULL);
 END $$;
 
 CREATE FUNCTION webos_shifts.patrol_start(target uuid,board_id uuid,version_no bigint,guard_slot text,
@@ -280,7 +280,7 @@ BEGIN
     SELECT * INTO prior FROM webos_shifts.patrol_defect d WHERE d.id=nonce;
     IF NOT FOUND THEN
         SELECT * INTO prior FROM webos_shifts.patrol_defect d
-        WHERE (d.patrol,d.round_no,d.title_key)=(p.id,round_no,lower(btrim(title)));
+        WHERE (d.patrol,d.round_no,d.title_key)=(p.id,patrol_add_defect.round_no,lower(btrim(patrol_add_defect.title)));
     END IF;
     IF FOUND THEN
         IF (prior.patrol,prior.round_no,prior.actor,prior.title,prior.detail)
@@ -289,7 +289,8 @@ BEGIN
         RETURN webos_shifts.patrol_defect_receipt(prior);
     END IF;
     IF EXISTS(SELECT FROM webos_shifts.patrol_handover WHERE patrol=p.id)
-        OR NOT EXISTS(SELECT FROM webos_shifts.patrol_observation o WHERE (o.patrol,o.round_no)=(p.id,round_no)) THEN
+        OR NOT EXISTS(SELECT FROM webos_shifts.patrol_observation o
+            WHERE (o.patrol,o.round_no)=(p.id,patrol_add_defect.round_no)) THEN
         RAISE EXCEPTION 'Report a defect from a completed round before signing handover' USING ERRCODE='WF409'; END IF;
     SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=p.board;
     pr:=webos_shifts.patrol_project(b.owner_subject,
