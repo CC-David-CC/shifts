@@ -1,0 +1,593 @@
+BEGIN;
+
+CREATE TABLE webos_shifts.staffing_board (
+    id uuid PRIMARY KEY, owner_subject text NOT NULL, item uuid NOT NULL,
+    business uuid NOT NULL, scope uuid NOT NULL, site text NOT NULL, site_name text NOT NULL, zone text NOT NULL,
+    week date NOT NULL CHECK(extract(isodow FROM week)=1),
+    FOREIGN KEY(owner_subject,item) REFERENCES webos_files.item,
+    FOREIGN KEY(business,scope) REFERENCES webos_business.scope,
+    UNIQUE(owner_subject,item,site,week)
+);
+CREATE TABLE webos_shifts.staffing_person (
+    board uuid REFERENCES webos_shifts.staffing_board, employee text, worker text NOT NULL REFERENCES webos_identity.subject,
+    PRIMARY KEY(board,employee), UNIQUE(board,worker)
+);
+CREATE TABLE webos_shifts.staffing_publication (
+    board uuid REFERENCES webos_shifts.staffing_board, version bigint CHECK(version>0),
+    revision bigint NOT NULL REFERENCES webos_exchange.file_revision, signer text NOT NULL REFERENCES webos_identity.subject,
+    PRIMARY KEY(board,version), UNIQUE(board,revision)
+);
+CREATE TABLE webos_shifts.staffing_request (
+    id uuid PRIMARY KEY, board uuid NOT NULL, version bigint NOT NULL,
+    kind text NOT NULL CHECK(kind IN ('leave','swap')), employee text NOT NULL,
+    shift text NOT NULL, recipient text, reason text NOT NULL CHECK(length(btrim(reason)) BETWEEN 1 AND 500),
+    submitted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY(board,version) REFERENCES webos_shifts.staffing_publication,
+    FOREIGN KEY(board,employee) REFERENCES webos_shifts.staffing_person,
+    FOREIGN KEY(board,recipient) REFERENCES webos_shifts.staffing_person,
+    CHECK((kind='swap')=(recipient IS NOT NULL)), CHECK(recipient IS DISTINCT FROM employee)
+);
+CREATE TABLE webos_shifts.staffing_consent (
+    request uuid PRIMARY KEY REFERENCES webos_shifts.staffing_request,
+    actor text NOT NULL REFERENCES webos_identity.subject, approved boolean NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_shifts.staffing_decision (
+    request uuid PRIMARY KEY REFERENCES webos_shifts.staffing_request,
+    nonce uuid NOT NULL UNIQUE, actor text NOT NULL REFERENCES webos_identity.subject,
+    approved boolean NOT NULL, reason text NOT NULL CHECK(length(btrim(reason)) BETWEEN 1 AND 500),
+    board uuid NOT NULL, replacement text, version bigint,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY(board,replacement) REFERENCES webos_shifts.staffing_person,
+    FOREIGN KEY(board,version) REFERENCES webos_shifts.staffing_publication,
+    CHECK(approved=(replacement IS NOT NULL) AND approved=(version IS NOT NULL))
+);
+CREATE TABLE webos_shifts.staffing_write (
+    subject text, item uuid, ordinal bigint, actor text NOT NULL REFERENCES webos_identity.subject,
+    digest text NOT NULL CHECK(digest ~ '^[0-9a-f]{64}$'),
+    PRIMARY KEY(subject,item,ordinal),
+    FOREIGN KEY(subject,item,ordinal) REFERENCES webos_files.revision DEFERRABLE INITIALLY DEFERRED
+);
+ALTER TABLE webos_shifts.staffing_board ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.staffing_person ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.staffing_publication ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.staffing_request ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.staffing_consent ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.staffing_decision ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.staffing_write ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_shifts.staffing_manager(b webos_shifts.staffing_board,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.owns(b.business,who) OR webos_business.allowed(b.business,b.scope,who,'manage')
+$$;
+
+CREATE FUNCTION webos_shifts.staffing_member(b webos_shifts.staffing_board,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT p.employee FROM webos_shifts.staffing_person p JOIN webos_teams.member m ON (m.business,m.subject)=(b.business,p.worker)
+    WHERE (p.board,p.worker,m.role)=(b.id,who,'worker')
+$$;
+
+CREATE FUNCTION webos_shifts.staffing_live(b webos_shifts.staffing_board,expected text)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project;
+BEGIN
+    SELECT * INTO f FROM webos_files.current_app_project WHERE (subject,id,codec)=(b.owner_subject,b.item,'shifts/1-json-1');
+    IF NOT FOUND OR (expected IS NOT NULL AND expected IS DISTINCT FROM f.id::text||'.'||f.ordinal) THEN
+        RAISE EXCEPTION 'Reopen the saved roster before continuing' USING ERRCODE='WF409'; END IF;
+    RETURN f;
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_site(b webos_shifts.staffing_board,edition bigint)
+RETURNS webos_shifts.site LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE place webos_shifts.site;
+BEGIN
+    SELECT s.* INTO place FROM webos_shifts.snapshot f JOIN webos_shifts.site s ON s.parent=f.row_id
+    WHERE (f.subject,f.item,f.ordinal,s.site_id)=(b.owner_subject,b.item,edition,b.site);
+    IF NOT FOUND OR (place.profile->>'name',place.profile->>'zone') IS DISTINCT FROM (b.site_name,b.zone) THEN
+        RAISE EXCEPTION 'The registered roster site changed' USING ERRCODE='WF409'; END IF;
+    RETURN place;
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_rows(site_backup jsonb,week_start date) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'id',s->>'id','date',s->>'date','start',s->>'start','end',s->>'end','role',coalesce(s->>'role',''),
+        'breakMinutes',coalesce((s->>'breakMinutes')::integer,0),'note',coalesce(s->>'note',''),
+        'assigneeId',nullif(s->>'assigneeId',''),'employee',
+            CASE WHEN coalesce(s->>'assigneeId','')='' THEN 'Open' ELSE coalesce(e->>'name','Former employee') END
+        ) ORDER BY s->>'date',s->>'start',s->>'id'),'[]')
+    FROM jsonb_array_elements(site_backup->'shifts') s LEFT JOIN jsonb_array_elements(site_backup->'employees') e
+        ON e->>'id'=s->>'assigneeId'
+    WHERE (s->>'date')::date>=week_start AND (s->>'date')::date<week_start+7
+$$;
+
+CREATE FUNCTION webos_shifts.staffing_published(b webos_shifts.staffing_board,version_no bigint)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE place webos_shifts.site; accepted record; issue record;
+BEGIN
+    SELECT p.version,p.signer,r.ordinal,r.token,r.digest INTO accepted
+    FROM webos_shifts.staffing_publication p JOIN webos_exchange.revision_info r ON r.revision=p.revision
+    WHERE p.board=b.id AND (version_no IS NULL OR p.version=version_no)
+    ORDER BY p.version DESC LIMIT 1;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Published staffing week unavailable' USING ERRCODE='WF404'; END IF;
+    place:=webos_shifts.staffing_site(b,accepted.ordinal);
+    SELECT p.body,p.row_id AS handle,s.row_id AS settings INTO STRICT issue FROM webos_shifts.settings s
+    JOIN webos_shifts.publication p ON p.parent=s.row_id
+    WHERE s.parent=place.row_id AND (p.week,p.revision)=(b.week::text,accepted.version);
+    RETURN issue.body||jsonb_build_object('rows',coalesce(webos_shifts.read_published_shift(issue.handle),'[]'),
+        'coverage',coalesce(webos_shifts.read_coverage(issue.settings),'[]'),'revisionToken',accepted.token,
+        'digest',accepted.digest,'ordinal',accepted.ordinal);
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_row(issue jsonb,native_shift text) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT row FROM jsonb_array_elements(issue->'rows') row WHERE row->>'id'=native_shift
+$$;
+
+CREATE FUNCTION webos_shifts.staffing_catalog() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'label',b.name,
+        'scopes',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',s.id,'label',s.name) ORDER BY s.name),'[]')
+                  FROM webos_business.scope s WHERE s.business=b.id AND s.id<>b.id),
+        'workers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',m.subject,'label',a.username) ORDER BY a.username),'[]')
+                   FROM webos_teams.member m JOIN webos_identity.account a USING(subject)
+                   WHERE m.business=b.id AND m.role='worker' AND NOT a.disabled)) ORDER BY b.name),'[]')
+        FROM webos_teams.business b WHERE webos_business.owns(b.id,who));
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_options(item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); f webos_files.current_app_project; b webos_shifts.staffing_board;
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    PERFORM webos_files.require_app_project('shifts/1-json-1','read');
+    b.owner_subject:=who; b.item:=item_id;
+    f:=webos_shifts.staffing_live(b,expected);
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',s.site_id,'label',s.profile->>'name','zone',s.profile->>'zone',
+        'people',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',e.native_id,'label',e.body->>'name')
+            ORDER BY e.body->>'name',e.native_id),'[]') FROM webos_shifts.employee e
+            WHERE e.parent=s.row_id AND coalesce((e.body->>'active')::boolean,true))) ORDER BY s.pos),'[]')
+    FROM webos_shifts.snapshot r JOIN webos_shifts.site s ON s.parent=r.row_id
+    WHERE (r.subject,r.item,r.ordinal)=(who,item_id,f.ordinal) AND s.site_id IS NOT NULL);
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_save(b webos_shifts.staffing_board,f webos_files.current_app_project,document jsonb,who text)
+RETURNS bigint LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE spec webos_files.project_codec; next_ordinal bigint:=f.ordinal+1; raw bytea; raw_digest text;
+BEGIN
+    SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec='shifts/1-json-1';
+    raw:=webos_files.write_generated(spec,f.subject,f.id,next_ordinal,document);
+    raw_digest:=encode(sha256(raw),'hex');
+    PERFORM webos_files.check_quota(f.subject,octet_length(raw)-f.size,0);
+    IF who<>b.owner_subject THEN
+        INSERT INTO webos_shifts.staffing_write VALUES(f.subject,f.id,next_ordinal,who,raw_digest);
+    END IF;
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+    VALUES(f.subject,f.id,next_ordinal,raw_digest,who,clock_timestamp(),f.codec,octet_length(raw));
+    RETURN webos_exchange.reference(f.subject,f.id,next_ordinal);
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_crew(b webos_shifts.staffing_board,version_ordinal bigint,native_shifts text[])
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE grant_project uuid; s record;
+BEGIN
+    SELECT p.project INTO STRICT grant_project FROM webos_teams.project p
+    WHERE (p.business,p.owner_subject,p.item,p.kind)=(b.business,b.owner_subject,b.item,'shifts');
+    FOR s IN SELECT c.row_id,c.native_id,p.worker,old.id AS previous_assignment,old.worker AS previous_worker
+        FROM webos_shifts.crew_shift c
+        JOIN webos_shifts.staffing_person p ON (p.board,p.employee)=(b.id,c.identity->>4)
+        LEFT JOIN webos_shifts.current_crew old ON (old.business,old.row_id)=(b.business,c.row_id)
+        WHERE (c.subject,c.item,c.ordinal,c.site_id)=(b.owner_subject,b.item,version_ordinal,b.site)
+        AND c.native_id=ANY(native_shifts)
+    LOOP
+        IF s.previous_worker IS NOT DISTINCT FROM s.worker THEN CONTINUE; END IF;
+        PERFORM FROM webos_teams.member m WHERE (m.business,m.subject,m.role)=(b.business,s.worker,'worker') FOR SHARE;
+        IF NOT FOUND OR NOT webos_teams.available_to(s.worker) OR NOT webos_files.app_available_to('shifts',s.worker) THEN
+            RAISE EXCEPTION 'The selected worker can no longer receive shifts' USING ERRCODE='WF409'; END IF;
+        IF s.previous_assignment IS NOT NULL THEN
+            RAISE EXCEPTION 'The existing shift assignment belongs to a different worker' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_teams.project_grant VALUES(b.business,grant_project,s.worker,'shifts.report-attendance') ON CONFLICT DO NOTHING;
+        INSERT INTO webos_shifts.crew_assignment(business,issued_shift,worker) VALUES(b.business,s.row_id,s.worker);
+    END LOOP;
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_publish(target uuid,team uuid,site_scope uuid,item_id uuid,expected text,site_key text,
+    week_start date,bindings jsonb,note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); b webos_shifts.staffing_board; f webos_files.current_app_project;
+    s webos_shifts.site; label text; root text[]; doc jsonb; native jsonb; rows jsonb; prev jsonb; revision_no bigint; ref bigint;
+    known jsonb; nowutc text:=to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"');
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_shifts.admit(who);
+    IF NOT webos_business.owns(team,who) THEN RAISE EXCEPTION 'Company roster owner required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=target;
+    IF FOUND THEN
+        IF (b.owner_subject,b.business,b.scope,b.item,b.site,b.week) IS DISTINCT FROM (who,team,site_scope,item_id,site_key,week_start)
+            THEN RAISE EXCEPTION 'The publication reference has been used' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    SELECT name INTO label FROM webos_business.scope WHERE (business,id)=(team,site_scope) AND id<>business;
+    IF NOT FOUND OR extract(isodow FROM week_start)<>1 OR length(btrim(note)) NOT BETWEEN 1 AND 500
+       OR jsonb_typeof(bindings) IS DISTINCT FROM 'object' OR (SELECT count(*) FROM jsonb_each(bindings)) NOT BETWEEN 1 AND 200
+       THEN RAISE EXCEPTION 'Choose a business site, Monday, employee accounts, and a publication note' USING ERRCODE='22023'; END IF;
+    b.owner_subject:=who; b.item:=item_id; b.site:=site_key; b.week:=week_start;
+    f:=webos_shifts.staffing_live(b,expected);
+    PERFORM webos_teams.bind_app_project(team,item_id,expected,'shifts/1-json-1');
+    SELECT t.* INTO s FROM webos_shifts.snapshot e JOIN webos_shifts.site t ON t.parent=e.row_id
+    WHERE (e.subject,e.item,e.ordinal,t.site_id)=(who,item_id,f.ordinal,site_key) AND lower(t.profile->>'name')=lower(label);
+    IF NOT FOUND OR NOT EXISTS(SELECT FROM pg_timezone_names WHERE name=s.profile->>'zone') THEN
+        RAISE EXCEPTION 'The roster site must match the registered business site and have a time zone' USING ERRCODE='WF409'; END IF;
+    SELECT webos_shifts.export_native(s.parent) INTO doc;
+    root:=CASE WHEN s.pos=0 THEN '{}'::text[] ELSE ARRAY['locations',(s.pos-1)::text,'backup'] END;
+    native:=doc#>root;
+    rows:=webos_shifts.staffing_rows(native,week_start);
+    IF rows='[]'::jsonb OR EXISTS(SELECT FROM jsonb_array_elements(rows) r WHERE r->>'assigneeId' IS NOT NULL
+        AND NOT bindings ? (r->>'assigneeId')) OR EXISTS(
+        SELECT FROM jsonb_each_text(bindings) m WHERE NOT EXISTS(SELECT FROM webos_shifts.employee e
+            WHERE (e.parent,e.native_id)=(s.row_id,m.key) AND coalesce((e.body->>'active')::boolean,true))
+        OR NOT EXISTS(SELECT FROM webos_teams.member t WHERE (t.business,t.subject,t.role)=(team,m.value,'worker'))) THEN
+        RAISE EXCEPTION 'Match each scheduled employee to a current worker in this business' USING ERRCODE='WF409'; END IF;
+    SELECT value INTO prev FROM jsonb_array_elements(native#>'{settings,publications}') value
+        WHERE value->>'week'=week_start::text ORDER BY (value->>'revision')::bigint DESC LIMIT 1;
+    IF prev->'rows' IS NOT DISTINCT FROM rows THEN
+        revision_no:=(prev->>'revision')::bigint;
+        ref:=webos_exchange.reference(who,item_id,f.ordinal);
+    ELSE
+        revision_no:=coalesce((prev->>'revision')::bigint,0)+1;
+        known:=coalesce(native#>'{settings,publications}','[]')||jsonb_build_array(jsonb_build_object(
+            'week',week_start,'revision',revision_no,'publishedAt',nowutc,'reason',btrim(note),'rows',rows));
+        doc:=jsonb_set(doc,root||ARRAY['settings','publications'],known,true);
+        ref:=webos_shifts.staffing_save(b,f,doc,who);
+        f.ordinal:=f.ordinal+1;
+    END IF;
+    INSERT INTO webos_shifts.staffing_board VALUES(target,who,item_id,team,site_scope,site_key,s.profile->>'name',s.profile->>'zone',week_start)
+        RETURNING * INTO b;
+    INSERT INTO webos_shifts.staffing_person SELECT b.id,key,value FROM jsonb_each_text(bindings);
+    INSERT INTO webos_shifts.staffing_publication VALUES(b.id,revision_no,ref,who);
+    PERFORM webos_shifts.staffing_crew(b,f.ordinal,ARRAY(SELECT r->>'id' FROM jsonb_array_elements(rows) r));
+    RETURN jsonb_build_object('id',b.id);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'This site week is already shared or a worker has two roster identities' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_span(row_value jsonb,zone_name text) RETURNS tstzrange
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT tstzrange(((row_value->>'date')::date+(row_value->>'start')::time) AT TIME ZONE zone_name,
+        (((row_value->>'date')::date+CASE WHEN row_value->>'end'<=row_value->>'start' THEN 1 ELSE 0 END)
+            +(row_value->>'end')::time) AT TIME ZONE zone_name,'[)')
+$$;
+
+CREATE FUNCTION webos_shifts.staffing_time_available(availability jsonb,shift jsonb,zone_name text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH bounds AS (SELECT webos_shifts.staffing_span(shift,zone_name) AS span),
+    dates AS (SELECT first.day::date AS day,b.span FROM bounds b
+        CROSS JOIN LATERAL generate_series((lower(b.span) AT TIME ZONE zone_name)::date,
+            ((upper(b.span)-interval '1 microsecond') AT TIME ZONE zone_name)::date,interval '1 day') AS first(day))
+    SELECT NOT EXISTS(
+        SELECT FROM dates d WHERE EXISTS(SELECT FROM jsonb_array_elements(availability->'exceptions') x
+            WHERE d.day BETWEEN (x->>'from')::date AND (x->>'to')::date)
+        OR EXISTS(SELECT FROM jsonb_array_elements(availability->'days') WITH ORDINALITY x(v,n)
+            WHERE x.n=extract(dow FROM d.day)+1 AND
+            ((x.v->>'off')::boolean OR (
+                webos_shifts.valid_time(x.v->>'start') AND webos_shifts.valid_time(x.v->>'end')
+                AND NOT ((d.span * tstzrange(d.day::timestamp AT TIME ZONE zone_name,
+                    (d.day+1)::timestamp AT TIME ZONE zone_name,'[)')) <@
+                    tstzrange((d.day+(x.v->>'start')::time) AT TIME ZONE zone_name,
+                        (CASE WHEN x.v->>'end'='23:59' THEN (d.day+1)::timestamp
+                            ELSE d.day+(x.v->>'end')::time END) AT TIME ZONE zone_name,'[)'))
+            )))
+    )
+$$;
+
+CREATE FUNCTION webos_shifts.staffing_file(target uuid,board_id uuid,version_no bigint,request_kind text,native_shift text,
+    replacement_id text,note text) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); b webos_shifts.staffing_board; worker_id text;
+    prior webos_shifts.staffing_request; issue jsonb; selected_shift jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=board_id;
+    worker_id:=webos_shifts.staffing_member(b,who);
+    IF worker_id IS NULL THEN RAISE EXCEPTION 'Worker schedule unavailable' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_shifts.staffing_request WHERE id=target;
+    IF FOUND THEN
+        IF (prior.board,prior.version,prior.kind,prior.employee,prior.shift,prior.recipient,prior.reason) IS DISTINCT FROM
+           (board_id,version_no,request_kind,worker_id,native_shift,replacement_id,btrim(note)) THEN
+            RAISE EXCEPTION 'This request reference is already in use' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',prior.id,'at',prior.submitted_at);
+    END IF;
+    issue:=webos_shifts.staffing_published(b,NULL);
+    IF (issue->>'revision')::bigint IS DISTINCT FROM version_no OR request_kind NOT IN ('leave','swap')
+        OR (request_kind='swap')<>(replacement_id IS NOT NULL) OR replacement_id=worker_id
+        OR note IS NULL OR length(btrim(note)) NOT BETWEEN 1 AND 500 THEN
+        RAISE EXCEPTION 'Review the current published week and complete this request' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_shifts.staffing_live(b,NULL);
+    SELECT row INTO selected_shift FROM jsonb_array_elements(issue->'rows') row
+        WHERE (row->>'id',row->>'assigneeId')=(native_shift,worker_id);
+    IF NOT FOUND OR lower(webos_shifts.staffing_span(selected_shift,b.zone))<=clock_timestamp() THEN
+        RAISE EXCEPTION 'Choose one of your upcoming shifts' USING ERRCODE='WF409'; END IF;
+    IF replacement_id IS NOT NULL AND NOT EXISTS(
+        SELECT FROM webos_shifts.staffing_person p JOIN webos_teams.member m ON (m.business,m.subject)=(b.business,p.worker)
+        WHERE (p.board,p.employee,m.role)=(b.id,replacement_id,'worker')) THEN
+        RAISE EXCEPTION 'The receiving employee is unavailable' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_shifts.staffing_request r
+        WHERE (r.board,r.shift,r.employee)=(b.id,native_shift,worker_id)
+        AND webos_shifts.staffing_row(webos_shifts.staffing_published(b,r.version),native_shift)=selected_shift
+        AND NOT EXISTS(SELECT FROM webos_shifts.staffing_decision d WHERE d.request=r.id)
+        AND NOT EXISTS(SELECT FROM webos_shifts.staffing_consent c WHERE c.request=r.id AND NOT c.approved)) THEN
+        RAISE EXCEPTION 'This shift already has a request for review' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_shifts.staffing_request(id,board,version,kind,employee,shift,recipient,reason)
+        VALUES(target,board_id,version_no,request_kind,worker_id,native_shift,replacement_id,btrim(note)) RETURNING * INTO prior;
+    RETURN jsonb_build_object('id',prior.id,'at',prior.submitted_at);
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_answer(request_id uuid,accept boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); b webos_shifts.staffing_board; r webos_shifts.staffing_request; c webos_shifts.staffing_consent;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO r FROM webos_shifts.staffing_request WHERE id=request_id;
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=r.board;
+    IF r.recipient IS NULL OR r.recipient IS DISTINCT FROM webos_shifts.staffing_member(b,who) THEN
+        RAISE EXCEPTION 'The addressed swap is unavailable' USING ERRCODE='42501'; END IF;
+    SELECT * INTO c FROM webos_shifts.staffing_consent WHERE request=r.id;
+    IF FOUND AND c.approved IS NOT DISTINCT FROM accept THEN RETURN jsonb_build_object('at',c.signed_at,'accepted',c.approved); END IF;
+    IF FOUND OR accept IS NULL OR EXISTS(SELECT FROM webos_shifts.staffing_decision d WHERE d.request=r.id)
+        OR webos_shifts.staffing_row(webos_shifts.staffing_published(b,r.version),r.shift) IS DISTINCT FROM
+           webos_shifts.staffing_row(webos_shifts.staffing_published(b,NULL),r.shift) THEN
+        RAISE EXCEPTION 'This swap can no longer be accepted' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_shifts.staffing_live(b,NULL);
+    INSERT INTO webos_shifts.staffing_consent(request,actor,approved) VALUES(r.id,who,accept) RETURNING * INTO c;
+    RETURN jsonb_build_object('at',c.signed_at,'accepted',c.approved);
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_change_site(b webos_shifts.staffing_board,r webos_shifts.staffing_request,
+    native jsonb,issue jsonb,replacement_id text,review_note text) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE original jsonb; shift jsonb; worker_id text; span tstzrange; leave_day daterange; leave_span tstzrange;
+    slots text[]:='{}'; employee jsonb; amended jsonb; snapshot jsonb; current_at timestamptz:=clock_timestamp();
+    at_text text:=to_char(current_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'); change_note text;
+BEGIN
+    SELECT row INTO STRICT original FROM jsonb_array_elements(issue->'rows') row WHERE row->>'id'=r.shift;
+    SELECT p.worker INTO worker_id FROM webos_shifts.staffing_person p WHERE (p.board,p.employee)=(b.id,replacement_id);
+    SELECT row INTO employee FROM jsonb_array_elements(native->'employees') row WHERE row->>'id'=replacement_id
+        AND coalesce((row->>'active')::boolean,true);
+    IF worker_id IS NULL OR employee IS NULL OR r.employee=replacement_id THEN
+        RAISE EXCEPTION 'Choose an active replacement at this site' USING ERRCODE='WF409'; END IF;
+    IF r.kind='leave' THEN
+        leave_day:=daterange((original->>'date')::date,(original->>'date')::date+1,'[)');
+        leave_span:=tstzrange(lower(leave_day)::timestamp AT TIME ZONE b.zone,upper(leave_day)::timestamp AT TIME ZONE b.zone,'[)');
+    END IF;
+    FOR shift IN SELECT row FROM jsonb_array_elements(native->'shifts') row
+        WHERE row->>'assigneeId'=r.employee AND (row->>'id'=r.shift OR
+            (r.kind='leave' AND webos_shifts.staffing_span(row,b.zone) && leave_span))
+    LOOP
+        span:=webos_shifts.staffing_span(shift,b.zone);
+        IF lower(span)<=current_at OR native->'attendance' ? (shift->>'id')
+            OR NOT EXISTS(SELECT FROM jsonb_array_elements(issue->'rows') row WHERE row->>'id'=shift->>'id')
+            OR EXISTS(SELECT FROM jsonb_array_elements(native->'swaps') row WHERE row->>'shiftId'=shift->>'id' AND row->>'status'='pending') THEN
+            RAISE EXCEPTION 'Review the affected shift, attendance, and pending swaps first' USING ERRCODE='WF409'; END IF;
+        IF NOT webos_shifts.staffing_time_available(native#>ARRAY['availability',replacement_id],shift,b.zone)
+            OR EXISTS(SELECT FROM jsonb_array_elements(native->'shifts') other WHERE other->>'assigneeId'=replacement_id
+                AND webos_shifts.staffing_span(other,b.zone) && span)
+            OR EXISTS(SELECT FROM webos_shifts.current_crew c WHERE c.worker=worker_id
+                AND NOT (c.subject=b.owner_subject AND c.item=b.item AND c.site_id=b.site)
+                AND coalesce(c.zone,'UTC') IN (SELECT name FROM pg_timezone_names)
+                AND webos_shifts.staffing_span(jsonb_build_object('date',c.day,'start',c.start_time,'end',c.end_time),
+                    coalesce(c.zone,'UTC')) && span) THEN
+            RAISE EXCEPTION 'The replacement has time off or another shift during this interval' USING ERRCODE='WF409'; END IF;
+        IF EXISTS(SELECT FROM jsonb_array_elements(native->'shifts') other
+            WHERE other->>'id'=ANY(slots) AND webos_shifts.staffing_span(other,b.zone) && span) THEN
+            RAISE EXCEPTION 'This leave covers overlapping shifts that need separate replacements' USING ERRCODE='WF409'; END IF;
+        slots:=array_append(slots,shift->>'id');
+    END LOOP;
+    IF cardinality(slots)=0 THEN RAISE EXCEPTION 'The selected assignment changed' USING ERRCODE='WF409'; END IF;
+    SELECT jsonb_agg(CASE WHEN row->>'id'=ANY(slots) THEN row||jsonb_build_object('assigneeId',replacement_id) ELSE row END ORDER BY n)
+        INTO amended FROM jsonb_array_elements(native->'shifts') WITH ORDINALITY x(row,n);
+    native:=jsonb_set(native,ARRAY['shifts'],amended);
+    IF r.kind='leave' THEN
+        amended:=coalesce(native->'availability','{}');
+        snapshot:=coalesce(amended->r.employee,'{}');
+        snapshot:=jsonb_set(snapshot,ARRAY['exceptions'],coalesce(snapshot->'exceptions','[]')||jsonb_build_array(
+            jsonb_build_object('id',r.id,'from',lower(leave_day),'to',lower(leave_day),'note',r.reason)));
+        native:=jsonb_set(native,ARRAY['availability'],jsonb_set(amended,ARRAY[r.employee],snapshot));
+    ELSE
+        snapshot:=jsonb_build_object('date',original->'date','start',original->'start','end',original->'end','role',original->'role');
+        native:=jsonb_set(native,ARRAY['swaps'],coalesce(native->'swaps','[]')||jsonb_build_array(jsonb_build_object(
+            'id',r.id,'shiftId',r.shift,'fromEmployeeId',r.employee,'toEmployeeId',replacement_id,'reason',r.reason,
+            'status','approved','createdAt',to_char(r.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+            'resolvedAt',at_text,'shiftSnapshot',snapshot)));
+    END IF;
+    change_note:=CASE r.kind WHEN 'leave' THEN 'Leave and coverage · ' ELSE 'Shift swap · ' END;
+    native:=jsonb_set(native,ARRAY['settings','publications'],(native#>'{settings,publications}')||jsonb_build_array(
+        jsonb_build_object('week',b.week,'revision',(issue->>'revision')::bigint+1,'publishedAt',at_text,
+            'reason',left(change_note||review_note,500),'rows',webos_shifts.staffing_rows(native,b.week))));
+    RETURN jsonb_build_object('native',native,'shifts',to_jsonb(slots));
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_decide(request_id uuid,target uuid,expected text,accept boolean,replacement_id text,note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); b webos_shifts.staffing_board; r webos_shifts.staffing_request;
+    f webos_files.current_app_project; place webos_shifts.site; d webos_shifts.staffing_decision;
+    root text[]; doc jsonb; native jsonb; issue jsonb; change jsonb; ids text[]; ref bigint; version_no bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO r FROM webos_shifts.staffing_request WHERE id=request_id;
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=r.board;
+    IF b.id IS NULL OR NOT webos_shifts.staffing_manager(b,who) OR EXISTS(
+       SELECT FROM webos_shifts.staffing_person p WHERE (p.board,p.worker)=(b.id,who)
+          AND p.employee IN (r.employee,r.recipient,replacement_id)) THEN
+        RAISE EXCEPTION 'Independent site supervisor required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO d FROM webos_shifts.staffing_decision WHERE request=r.id;
+    IF FOUND THEN
+        IF (d.nonce,d.actor,d.approved,d.replacement,d.reason) IS DISTINCT FROM (target,who,accept,replacement_id,btrim(note))
+            THEN RAISE EXCEPTION 'This request already has a decision' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',r.id,'accepted',d.approved,'version',d.version,'at',d.signed_at);
+    END IF;
+    IF accept IS NULL OR note IS NULL OR length(btrim(note)) NOT BETWEEN 1 AND 500 OR accept<>(replacement_id IS NOT NULL)
+        THEN RAISE EXCEPTION 'Record a decision and its reason' USING ERRCODE='22023'; END IF;
+    f:=webos_shifts.staffing_live(b,expected);
+    IF accept THEN
+        IF r.kind='swap' AND (r.recipient IS DISTINCT FROM replacement_id OR NOT EXISTS(
+            SELECT FROM webos_shifts.staffing_consent c WHERE (c.request,c.approved)=(r.id,true))) THEN
+            RAISE EXCEPTION 'The receiving employee must accept the swap first' USING ERRCODE='WF409'; END IF;
+        issue:=webos_shifts.staffing_published(b,NULL);
+        IF webos_shifts.staffing_row(webos_shifts.staffing_published(b,r.version),r.shift) IS DISTINCT FROM
+           webos_shifts.staffing_row(issue,r.shift) THEN
+            RAISE EXCEPTION 'The published shift changed after the request' USING ERRCODE='WF409'; END IF;
+        version_no:=(issue->>'revision')::bigint;
+        place:=webos_shifts.staffing_site(b,f.ordinal);
+        root:=CASE WHEN place.pos=0 THEN '{}' ELSE ARRAY['locations',(place.pos-1)::text,'backup'] END;
+        doc:=webos_shifts.export_native(place.parent);
+        native:=doc#>root;
+        IF webos_shifts.staffing_rows(native,b.week) IS DISTINCT FROM issue->'rows'
+            OR coalesce(native#>'{settings,coverage}','[]') IS DISTINCT FROM issue->'coverage'
+            OR NOT EXISTS(SELECT FROM jsonb_array_elements(native#>'{settings,publications}') p
+                WHERE p->>'week'=b.week::text AND (p->>'revision')::bigint=version_no AND p->'rows'=issue->'rows')
+            OR EXISTS(SELECT FROM jsonb_array_elements(native#>'{settings,publications}') p
+                WHERE p->>'week'=b.week::text AND (p->>'revision')::bigint>version_no) THEN
+            RAISE EXCEPTION 'Review the unshared edits to this roster before deciding' USING ERRCODE='WF409'; END IF;
+        change:=webos_shifts.staffing_change_site(b,r,native,issue,replacement_id,btrim(note));
+        ids:=ARRAY(SELECT jsonb_array_elements_text(change->'shifts'));
+        IF EXISTS(SELECT FROM webos_shifts.current_crew a JOIN webos_shifts.crew_report q ON q.assignment=a.id
+            WHERE (a.subject,a.item,a.site_id,a.business)=(b.owner_subject,b.item,b.site,b.business)
+                AND a.native_id=ANY(ids) AND NOT EXISTS(SELECT FROM webos_shifts.crew_decision d0 WHERE d0.report=q.id)) THEN
+            RAISE EXCEPTION 'Review pending attendance before changing this shift' USING ERRCODE='WF409'; END IF;
+        UPDATE webos_shifts.crew_assignment active SET retired_at=clock_timestamp()
+        FROM webos_shifts.current_crew a WHERE active.id=a.id
+           AND (a.subject,a.item,a.site_id,a.business)=(b.owner_subject,b.item,b.site,b.business) AND a.native_id=ANY(ids);
+        doc:=CASE WHEN cardinality(root)=0 THEN change->'native' ELSE jsonb_set(doc,root,change->'native',false) END;
+        ref:=webos_shifts.staffing_save(b,f,doc,who);
+        version_no:=version_no+1;
+        INSERT INTO webos_shifts.staffing_publication VALUES(b.id,version_no,ref,who);
+        PERFORM webos_shifts.staffing_crew(b,f.ordinal+1,ids);
+    END IF;
+    INSERT INTO webos_shifts.staffing_decision(request,nonce,actor,approved,reason,board,replacement,version)
+        VALUES(r.id,target,who,accept,btrim(note),b.id,replacement_id,version_no) RETURNING * INTO d;
+    RETURN jsonb_build_object('id',r.id,'accepted',d.approved,'version',d.version,'at',d.signed_at);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'The roster or decision changed' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'site',b.site_name,'week',b.week,
+        'business',t.name,'zone',b.zone) ORDER BY b.week DESC,b.site_name),'[]')
+    FROM webos_shifts.staffing_board b JOIN webos_teams.business t ON t.id=b.business
+    WHERE webos_shifts.staffing_manager(b,who) OR webos_shifts.staffing_member(b,who) IS NOT NULL);
+END $$;
+
+CREATE FUNCTION webos_shifts.staffing_open(board_id uuid,version_no bigint) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); b webos_shifts.staffing_board; issue jsonb; latest jsonb; roster jsonb;
+    role_manager boolean; me text; place webos_shifts.site; people jsonb; changes jsonb; editions jsonb; current_token text;
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=board_id;
+    role_manager:=webos_shifts.staffing_manager(b,who);
+    me:=webos_shifts.staffing_member(b,who);
+    IF b.id IS NULL OR NOT role_manager AND me IS NULL THEN
+        RAISE EXCEPTION 'Published staffing week unavailable' USING ERRCODE='42501'; END IF;
+    latest:=webos_shifts.staffing_published(b,NULL);
+    issue:=CASE WHEN version_no IS NULL THEN latest ELSE webos_shifts.staffing_published(b,version_no) END;
+    place:=webos_shifts.staffing_site(b,(latest->>'ordinal')::bigint);
+    SELECT coalesce(jsonb_agg(x ORDER BY x->>'date',x->>'start',x->>'id'),'[]') INTO roster
+    FROM jsonb_array_elements(issue->'rows') x WHERE role_manager OR x->>'assigneeId'=me;
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',p.employee,'label',e.body->>'name') ORDER BY e.body->>'name',p.employee),'[]')
+    INTO people FROM webos_shifts.staffing_person p JOIN webos_shifts.employee e ON (e.parent,e.native_id)=(place.row_id,p.employee)
+    JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(b.business,p.worker,'worker') WHERE p.board=b.id;
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'kind',r.kind,'version',r.version,
+        'requester',r.employee,'recipient',r.recipient,
+        'reason',CASE WHEN role_manager OR me IN (r.employee,r.recipient) THEN r.reason END,
+        'consent',c.approved,'decision',d.approved,
+        'decisionNote',d.reason,'resultVersion',d.version,'replacement',d.replacement,
+        'shift',original.shift,'stale',original.shift IS DISTINCT FROM webos_shifts.staffing_row(latest,r.shift))
+        ORDER BY r.submitted_at),'[]') INTO changes
+    FROM webos_shifts.staffing_request r LEFT JOIN webos_shifts.staffing_consent c ON c.request=r.id
+    LEFT JOIN webos_shifts.staffing_decision d ON d.request=r.id
+    CROSS JOIN LATERAL webos_shifts.staffing_row(webos_shifts.staffing_published(b,r.version),r.shift) original(shift)
+    WHERE r.board=b.id AND (role_manager OR me IN (r.employee,r.recipient,d.replacement));
+    SELECT coalesce(jsonb_agg(version ORDER BY version DESC),'[]') INTO editions FROM webos_shifts.staffing_publication WHERE board=b.id;
+    SELECT f.id::text||'.'||f.ordinal INTO current_token FROM webos_files.current_app_project f
+        WHERE (f.subject,f.id,f.codec)=(b.owner_subject,b.item,'shifts/1-json-1');
+    RETURN jsonb_build_object('id',b.id,'site',b.site_name,'week',b.week,'zone',b.zone,'manage',role_manager,'me',me,
+        'current',current_token IS NOT NULL,'currentToken',CASE WHEN role_manager THEN current_token END,
+        'latest',latest->'revision','version',issue->'revision','edition',issue->'revisionToken','digest',issue->'digest',
+        'note',issue->'reason','versions',editions,'people',people,'roster',roster,'coverage',issue->'coverage','requests',changes);
+END $$;
+
+CREATE OR REPLACE FUNCTION webos_shifts.accept_revision() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE edition bigint;
+BEGIN
+    IF TG_TABLE_NAME='revision' THEN
+        IF NEW.codec IS DISTINCT FROM 'shifts/1-json-1'
+           AND NOT EXISTS(SELECT FROM webos_files.location WHERE (subject,id)=(NEW.subject,NEW.id) AND lower(name) LIKE '%.shifts')
+           AND NOT EXISTS(SELECT FROM webos_files.preview_item WHERE (subject,id,app)=(NEW.subject,NEW.id,'shifts'))
+           THEN RETURN NEW; END IF;
+        IF NEW.actor IS DISTINCT FROM NEW.subject THEN
+            IF NEW.codec IS DISTINCT FROM 'shifts/1-json-1' OR NEW.actor IS DISTINCT FROM webos_files.active_subject()
+                OR NOT webos_files.app_available_to('shifts',NEW.actor)
+                OR NOT webos_files.app_available_to('shifts',NEW.subject)
+                OR (NOT EXISTS(SELECT FROM webos_shifts.staff_departure_revision r
+                    WHERE (r.subject,r.item,r.ordinal,r.actor,r.digest)=(NEW.subject,NEW.id,NEW.ordinal,NEW.actor,NEW.digest))
+                    AND NOT EXISTS(SELECT FROM webos_shifts.staffing_write r
+                        WHERE (r.subject,r.item,r.ordinal,r.actor,r.digest)=(NEW.subject,NEW.id,NEW.ordinal,NEW.actor,NEW.digest)))
+            THEN RAISE EXCEPTION 'A signed staffing change is required for a delegated roster revision' USING ERRCODE='42501'; END IF;
+        ELSE
+            PERFORM webos_shifts.admit(NEW.subject);
+        END IF;
+        edition:=NEW.ordinal;
+    ELSE
+        IF (lower(NEW.name) NOT LIKE '%.shifts' AND NOT EXISTS(SELECT FROM webos_files.preview_item
+               WHERE (subject,id,app)=(NEW.subject,NEW.id,'shifts')))
+           OR EXISTS(SELECT FROM webos_files.item WHERE (subject,id)=(NEW.subject,NEW.id) AND directory) THEN RETURN NEW; END IF;
+        PERFORM webos_shifts.admit(NEW.subject);
+        SELECT max(ordinal) INTO edition FROM webos_files.revision WHERE (subject,id)=(NEW.subject,NEW.id);
+    END IF;
+    IF edition IS NULL THEN RETURN NEW; END IF;
+    IF EXISTS(SELECT FROM webos_files.revision r WHERE (r.subject,r.id,r.ordinal)=(NEW.subject,NEW.id,edition)
+               AND r.codec IS NOT NULL AND r.codec<>'shifts/1-json-1') THEN
+        RAISE EXCEPTION 'File belongs to another application' USING ERRCODE='22023';
+    END IF;
+    PERFORM webos_shifts.import_native(NEW.subject,NEW.id,edition);
+    INSERT INTO webos_files.versioned_item VALUES(NEW.subject,NEW.id) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_files.preview_item VALUES(NEW.subject,NEW.id,'shifts') ON CONFLICT DO NOTHING;
+    IF NOT EXISTS(SELECT FROM webos_files.preview_item WHERE (subject,id,app)=(NEW.subject,NEW.id,'shifts')) THEN
+        RAISE EXCEPTION 'File belongs to another application' USING ERRCODE='22023';
+    END IF;
+    RETURN NEW;
+EXCEPTION WHEN data_exception OR integrity_constraint_violation OR no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION 'Invalid Shifts project' USING ERRCODE='22023';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION webos_shifts.staffing_manager(webos_shifts.staffing_board,text),
+    webos_shifts.staffing_member(webos_shifts.staffing_board,text),webos_shifts.staffing_live(webos_shifts.staffing_board,text),
+    webos_shifts.staffing_site(webos_shifts.staffing_board,bigint),webos_shifts.staffing_rows(jsonb,date),
+    webos_shifts.staffing_published(webos_shifts.staffing_board,bigint),webos_shifts.staffing_row(jsonb,text),webos_shifts.staffing_save(webos_shifts.staffing_board,webos_files.current_app_project,jsonb,text),
+    webos_shifts.staffing_crew(webos_shifts.staffing_board,bigint,text[]),webos_shifts.staffing_span(jsonb,text),
+    webos_shifts.staffing_time_available(jsonb,jsonb,text),
+    webos_shifts.staffing_change_site(webos_shifts.staffing_board,webos_shifts.staffing_request,jsonb,jsonb,text,text)
+FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_shifts.staffing_catalog(),webos_shifts.staffing_options(uuid,text),
+    webos_shifts.staffing_publish(uuid,uuid,uuid,uuid,text,text,date,jsonb,text),
+    webos_shifts.staffing_file(uuid,uuid,bigint,text,text,text,text),webos_shifts.staffing_answer(uuid,boolean),
+    webos_shifts.staffing_decide(uuid,uuid,text,boolean,text,text),webos_shifts.staffing_list(),webos_shifts.staffing_open(uuid,bigint)
+FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_shifts.staffing_catalog(),webos_shifts.staffing_options(uuid,text),
+    webos_shifts.staffing_publish(uuid,uuid,uuid,uuid,text,text,date,jsonb,text),
+    webos_shifts.staffing_file(uuid,uuid,bigint,text,text,text,text),webos_shifts.staffing_answer(uuid,boolean),
+    webos_shifts.staffing_decide(uuid,uuid,text,boolean,text,text),webos_shifts.staffing_list(),webos_shifts.staffing_open(uuid,bigint)
+TO :"files_role";
+
+COMMIT;
