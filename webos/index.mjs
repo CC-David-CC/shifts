@@ -17,6 +17,8 @@ export function mount(host) {
       if (controller.signal.aborted || !context.valid()) return;
       const {installCrewAttendance} = await import('./native/crew-attendance.mjs');
       await installCrewAttendance(studio, context, controller.signal);
+      const {installEmergencyRelief} = await import('./emergency-relief.mjs');
+      installEmergencyRelief(studio,context,controller.signal,host,'shelter');
     }).catch(error => {
       if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Crew attendance unavailable.',error.message);
     });
