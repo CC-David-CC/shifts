@@ -15,6 +15,8 @@ export function mount(host) {
     studio.ready.then(async () => {
       const context = await host.storage.workspaceFileContext();
       if (controller.signal.aborted || !context.valid()) return;
+      const {installShiftRelief} = await import('./native/shift-relief.mjs');
+      installShiftRelief(studio,context,controller.signal,host);
       const {installStaffing} = await import('./native/staffing.mjs');
       installStaffing(studio,context,controller.signal);
       const {installStaffPlacement} = await import('./staff-placement.mjs');

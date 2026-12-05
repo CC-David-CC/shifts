@@ -38,3 +38,7 @@ Looking up an assignment only returns its scheduled worker, site, hours, role an
 The scheduler shares one saved site's week with named business members. Each publication points to the exact native roster edition and the site's coverage requirements and time zone from that edition. Employees can open their own published assignments and the requests they participate in. The site supervisor can review the full week.
 
 Employees request leave for a scheduled day or propose that another employee take a shift. A swap requires the receiving employee's separate decision. The supervisor resolves the change against the current roster, with checks for existing attendance, overlapping shifts and availability. Approval appends a native publication, records time off or an approved swap, and reissues the affected crew assignments in the same transaction. Earlier editions and their coverage remain readable.
+
+## No-show relief
+
+A site dispatcher uses **No-show and relief** for an in-progress published shift with an open Field Service visit. Reporting the no-show retires the outgoing assignments and publishes the roster slot as uncovered. The replacement receives the site instructions, open issues and the pinned visit notes. Accepting acknowledges the assignment. Coverage resumes when the worker records arrival, which publishes the replacement and hands them the same open visit. The recorded gap runs from the original scheduled start to the signed arrival.

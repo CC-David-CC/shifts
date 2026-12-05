@@ -33,7 +33,7 @@ FIELDS = {
     'crew-review': ('business', 'path', 'revision', 'report', 'outcome', 'reason'),
 }
 
-STAFFING = {
+SCHEDULE_COMMANDS = {
     'staffing-list': ('staffing_list', ()),
     'staffing-catalog': ('staffing_catalog', ()),
     'staffing-options': ('staffing_options', ('project', 'revision')),
@@ -42,18 +42,28 @@ STAFFING = {
     'staffing-request': ('staffing_file', ('target', 'board', 'version', 'kind', 'shift', 'replacement', 'note')),
     'staffing-answer': ('staffing_answer', ('request', 'accept')),
     'staffing-decide': ('staffing_decide', ('request', 'target', 'revision', 'accept', 'replacement', 'note')),
+    'shift-relief-list': ('relief_list', ()),
+    'shift-relief-open': ('relief_open', ('incident',)),
+    'shift-relief-options': ('relief_options', ('board', 'shift')),
+    'shift-relief-dispatch': ('relief_dispatch', (
+        'target', 'board', 'version', 'shift', 'replacement', 'visitAssignment', 'instructions', 'issues')),
+    'shift-relief-reoffer': ('relief_reoffer', ('incident', 'target', 'previousOffer', 'replacement', 'note')),
+    'shift-relief-answer': ('relief_answer', ('offer', 'accept')),
+    'shift-relief-arrive': ('relief_arrive', ('offer', 'target')),
 }
-STAFFING_READS = {'staffing-list', 'staffing-catalog', 'staffing-options', 'staffing-open'}
+SCHEDULE_READS = {'staffing-list', 'staffing-catalog', 'staffing-options', 'staffing-open',
+                  'shift-relief-list', 'shift-relief-open', 'shift-relief-options'}
 
 
-def staffing_request(store, principal, request):
+def schedule_request(store, principal, request):
     operation = request['operation']
-    function, fields = STAFFING[operation]
+    function, fields = SCHEDULE_COMMANDS[operation]
     exact(request, ('resource', 'operation', *fields))
     arguments = []
     for key in fields:
         value = request[key]
-        if key in {'target', 'business', 'scope', 'project', 'board', 'request'}:
+        if key in {'target', 'business', 'scope', 'project', 'board', 'request', 'incident', 'offer',
+                   'previousOffer', 'visitAssignment'}:
             value = identifier(value)
         elif key == 'version':
             if (value is not None or operation != 'staffing-open') and (type(value) is not int or not 0 < value < 2**63):
@@ -78,12 +88,13 @@ def staffing_request(store, principal, request):
                     raise Denied('Choose the enrolled account for each named worker')
                 identifier(worker[5:])
             value = Jsonb(value)
-        elif value is not None or key != 'replacement':
-            if not isinstance(value, str) or not 1 <= len(value.strip()) <= 500 or '\x00' in value:
-                raise Denied('Complete the highlighted staffing details')
+        elif not (value is None and (key == 'replacement' or (operation == 'shift-relief-options' and key == 'shift'))):
+            limit = 2000 if key in ('instructions', 'issues') else 500
+            if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit or '\x00' in value:
+                raise Denied('Complete the highlighted roster details')
         arguments.append(value)
     placeholders = ','.join('%s' for _ in fields)
-    connection = store.tree if operation in STAFFING_READS else store.mutation
+    connection = store.tree if operation in SCHEDULE_READS else store.mutation
     with connection(principal) as db:
         return db.execute(f'SELECT webos_shifts.{function}({placeholders})', arguments).fetchone()[0]
 MAX_PROJECT_BYTES = 128 * 1024 * 1024
@@ -146,8 +157,8 @@ def dispatch(store, principal, request):
     op = request.get('operation')
     if request.get('resource') != 'shifts' or not isinstance(op, str):
         raise Denied('Unknown crew command')
-    if op in STAFFING:
-        return staffing_request(store, principal, request)
+    if op in SCHEDULE_COMMANDS:
+        return schedule_request(store, principal, request)
     if op not in FIELDS:
         raise Denied('Unknown crew command')
     catalog = 'path' in FIELDS[op] and 'project' in request
