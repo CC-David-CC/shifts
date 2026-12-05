@@ -2,7 +2,7 @@
 
 
 import base64
-from datetime import date
+from datetime import date, datetime
 import re
 from uuid import UUID
 
@@ -50,9 +50,54 @@ SCHEDULE_COMMANDS = {
     'shift-relief-reoffer': ('relief_reoffer', ('incident', 'target', 'previousOffer', 'replacement', 'note')),
     'shift-relief-answer': ('relief_answer', ('offer', 'accept')),
     'shift-relief-arrive': ('relief_arrive', ('offer', 'target')),
+    'patrol-list': ('patrol_list', ()),
+    'patrol-open': ('patrol_open', ('patrol',)),
+    'patrol-options': ('patrol_options', ('board', 'source', 'project', 'revision')),
+    'patrol-start': ('patrol_start', (
+        'target', 'board', 'version', 'shift', 'nextBoard', 'nextVersion', 'nextShift',
+        'propertyProject', 'propertyRevision', 'propertyBook', 'property',
+        'fieldProject', 'fieldRevision', 'fieldBranch', 'client', 'fieldProperty', 'area', 'instructions', 'plan')),
+    'patrol-observe': ('patrol_observe', ('patrol', 'round', 'target', 'observedAt', 'note')),
+    'patrol-defect': ('patrol_add_defect', ('patrol', 'round', 'target', 'title', 'detail')),
+    'patrol-sign': ('patrol_sign_handover', ('patrol', 'target', 'note')),
+    'patrol-accept': ('patrol_accept_handover', ('patrol',)),
+    'patrol-approve': ('patrol_approve', ('patrol', 'target', 'note')),
+    'patrol-receive': ('patrol_receive', ('patrol', 'folder')),
 }
 SCHEDULE_READS = {'staffing-list', 'staffing-catalog', 'staffing-options', 'staffing-open',
-                  'shift-relief-list', 'shift-relief-open', 'shift-relief-options'}
+                  'shift-relief-list', 'shift-relief-open', 'shift-relief-options',
+                  'patrol-list', 'patrol-open', 'patrol-options'}
+
+
+def patrol_argument(key, value):
+    if key == 'round':
+        if type(value) is not int or not 1 <= value <= 40:
+            raise Denied('Choose a patrol round')
+    elif key == 'observedAt':
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}', value):
+            raise Denied('Enter the date and time at the site')
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            raise Denied('Enter a valid date and time') from None
+    elif key == 'plan':
+        if not isinstance(value, list) or not 1 <= len(value) <= 40:
+            raise Denied('Schedule between one and 40 rounds')
+        for entry in value:
+            if not isinstance(entry, dict) or entry.keys() != {'minutes', 'checkpoint'}:
+                raise Denied('Enter a time and checkpoint for each round')
+            minutes, checkpoint = entry['minutes'], entry['checkpoint']
+            if type(minutes) is not int or not 1 <= minutes <= 1500 or not isinstance(checkpoint, str) \
+                    or not 1 <= len(checkpoint.strip()) <= 160 or '\x00' in checkpoint:
+                raise Denied('Enter a valid time and checkpoint for each round')
+        return Jsonb(value)
+    elif key == 'folder':
+        return list(parts(value))
+    else:
+        limit = {'area': 200, 'title': 120, 'note': 2000, 'detail': 2000, 'instructions': 2000}.get(key, 500)
+        if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit or '\x00' in value:
+            raise Denied('Complete the highlighted patrol details')
+    return value
 
 
 def schedule_request(store, principal, request):
@@ -62,16 +107,19 @@ def schedule_request(store, principal, request):
     arguments = []
     for key in fields:
         value = request[key]
+        if operation == 'patrol-options' and request['source'] == 'shifts' and key in {'project', 'revision'} and value is None:
+            arguments.append(None)
+            continue
         if key in {'target', 'business', 'scope', 'project', 'board', 'request', 'incident', 'offer',
-                   'previousOffer', 'visitAssignment'}:
+                   'previousOffer', 'visitAssignment', 'patrol', 'nextBoard', 'propertyProject', 'fieldProject'}:
             value = identifier(value)
-        elif key == 'version':
+        elif key in {'version', 'nextVersion'}:
             if (value is not None or operation != 'staffing-open') and (type(value) is not int or not 0 < value < 2**63):
                 raise Denied('Choose a published edition')
         elif key == 'accept':
             if type(value) is not bool:
                 raise Denied('Choose a decision')
-        elif key == 'revision':
+        elif key in {'revision', 'propertyRevision', 'fieldRevision'}:
             value = accepted_revision(value)
         elif key == 'week':
             if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
@@ -88,6 +136,8 @@ def schedule_request(store, principal, request):
                     raise Denied('Choose the enrolled account for each named worker')
                 identifier(worker[5:])
             value = Jsonb(value)
+        elif operation.startswith('patrol-'):
+            value = patrol_argument(key, value)
         elif not (value is None and (key == 'replacement' or (operation == 'shift-relief-options' and key == 'shift'))):
             limit = 2000 if key in ('instructions', 'issues') else 500
             if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit or '\x00' in value:

@@ -1,0 +1,521 @@
+BEGIN;
+
+CREATE TABLE webos_shifts.patrol_run (
+    id uuid PRIMARY KEY, board uuid NOT NULL, roster_version bigint NOT NULL,
+    relief_board uuid NOT NULL, relief_version bigint NOT NULL,
+    guard_shift text NOT NULL, relief_shift text NOT NULL,
+    guard text NOT NULL REFERENCES webos_identity.subject, relief text NOT NULL REFERENCES webos_identity.subject,
+    location text NOT NULL CHECK(length(btrim(location)) BETWEEN 1 AND 200),
+    instructions text NOT NULL CHECK(length(btrim(instructions)) BETWEEN 1 AND 2000),
+    starts timestamptz NOT NULL, ends timestamptz NOT NULL, relief_starts timestamptz NOT NULL,
+    property_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    property_book text NOT NULL, property_id text NOT NULL,
+    field_source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    field_branch text NOT NULL, field_client text NOT NULL, field_property text NOT NULL,
+    FOREIGN KEY(board,roster_version) REFERENCES webos_shifts.staffing_publication,
+    FOREIGN KEY(relief_board,relief_version) REFERENCES webos_shifts.staffing_publication,
+    UNIQUE(board,guard_shift), CHECK(guard<>relief AND starts<ends AND ends<=relief_starts)
+);
+CREATE TABLE webos_shifts.patrol_round (
+    patrol uuid REFERENCES webos_shifts.patrol_run,
+    ordinal integer CHECK(ordinal BETWEEN 1 AND 40),
+    due_at timestamptz NOT NULL,
+    checkpoint text NOT NULL CHECK(length(btrim(checkpoint)) BETWEEN 1 AND 160),
+    PRIMARY KEY(patrol,ordinal), UNIQUE(patrol,due_at)
+);
+CREATE TABLE webos_shifts.patrol_observation (
+    patrol uuid, round_no integer,
+    nonce uuid NOT NULL UNIQUE, actor text NOT NULL REFERENCES webos_identity.subject,
+    observed_at timestamptz NOT NULL, note text NOT NULL CHECK(length(note)<=2000),
+    filed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(patrol,round_no),
+    FOREIGN KEY(patrol,round_no) REFERENCES webos_shifts.patrol_round,
+    CHECK(observed_at<=filed_at)
+);
+CREATE TABLE webos_shifts.patrol_defect (
+    id uuid PRIMARY KEY, patrol uuid NOT NULL, round_no integer NOT NULL,
+    actor text NOT NULL REFERENCES webos_identity.subject, filed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    title text NOT NULL CHECK(length(btrim(title)) BETWEEN 1 AND 120),
+    detail text NOT NULL CHECK(length(btrim(detail)) BETWEEN 1 AND 2000),
+    title_key text GENERATED ALWAYS AS (lower(btrim(title))) STORED,
+    property_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    field_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    number bigint NOT NULL CHECK(number>0),
+    FOREIGN KEY(patrol,round_no) REFERENCES webos_shifts.patrol_observation,
+    UNIQUE(patrol,round_no,title_key)
+);
+CREATE TABLE webos_shifts.patrol_handover (
+    patrol uuid PRIMARY KEY REFERENCES webos_shifts.patrol_run,
+    id uuid NOT NULL UNIQUE, actor text NOT NULL REFERENCES webos_identity.subject,
+    note text NOT NULL CHECK(length(btrim(note)) BETWEEN 1 AND 2000),
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_shifts.patrol_acceptance (
+    patrol uuid PRIMARY KEY REFERENCES webos_shifts.patrol_handover,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    accepted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_shifts.patrol_report (
+    patrol uuid PRIMARY KEY REFERENCES webos_shifts.patrol_acceptance,
+    id uuid NOT NULL UNIQUE, approver text NOT NULL REFERENCES webos_identity.subject,
+    note text NOT NULL CHECK(length(btrim(note)) BETWEEN 1 AND 2000),
+    offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer,
+    approved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+ALTER TABLE webos_shifts.patrol_run ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.patrol_round ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.patrol_observation ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.patrol_defect ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.patrol_handover ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.patrol_acceptance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_shifts.patrol_report ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_shifts.patrol_role(p webos_shifts.patrol_run,b webos_shifts.staffing_board,who text)
+RETURNS text LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN who=b.owner_subject AND webos_business.owns(b.business,who) THEN 'owner'
+        WHEN who=p.guard AND EXISTS(SELECT FROM webos_teams.member m WHERE (m.business,m.subject,m.role)=(b.business,who,'worker')) THEN 'guard'
+        WHEN who=p.relief AND EXISTS(SELECT FROM webos_teams.member m WHERE (m.business,m.subject,m.role)=(b.business,who,'worker')) THEN 'relief'
+        WHEN webos_business.allowed(b.business,b.scope,who,'manage') THEN 'supervisor' END
+$$;
+
+CREATE FUNCTION webos_shifts.patrol_project(who text,item_id uuid,codec_name text,expected text DEFAULT NULL)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project;
+BEGIN
+    SELECT * INTO f FROM webos_files.current_app_project WHERE (subject,id,codec)=(who,item_id,codec_name);
+    IF NOT FOUND OR (expected IS NOT NULL AND expected IS DISTINCT FROM f.id::text||'.'||f.ordinal) THEN
+        RAISE EXCEPTION 'Reopen the saved project' USING ERRCODE='WF409'; END IF;
+    RETURN f;
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_doc(f webos_files.current_app_project) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT convert_from(webos_files.revision_bytes(f.subject,f.id,f.ordinal),'UTF8')::jsonb
+$$;
+
+CREATE FUNCTION webos_shifts.patrol_field_books(doc jsonb)
+RETURNS TABLE(id text,site text,path text[])
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT '@primary',doc#>>'{branch,name}',ARRAY['backup','collections']
+    UNION ALL SELECT x#>>'{branch,id}',x#>>'{branch,name}',ARRAY['branches',(n-1)::text,'document','backup','collections']
+        FROM jsonb_array_elements(doc->'branches') WITH ORDINALITY b(x,n)
+$$;
+
+CREATE FUNCTION webos_shifts.patrol_options(board_id uuid,source text,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); b webos_shifts.staffing_board; f webos_files.current_app_project; doc jsonb;
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=board_id;
+    IF b.id IS NULL OR b.owner_subject<>who OR NOT webos_business.owns(b.business,who) THEN
+        RAISE EXCEPTION 'The property and roster owner must configure the patrol' USING ERRCODE='42501'; END IF;
+    IF source='shifts' THEN
+        RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('board',other.id,'version',recording->'revision',
+            'shift',row->>'id','date',row->>'date','start',row->>'start','end',row->>'end','worker',row->>'employee')
+            ORDER BY row->>'date',row->>'start'),'[]')
+        FROM webos_shifts.staffing_board other
+        CROSS JOIN LATERAL webos_shifts.staffing_published(other,NULL) AS pub(recording)
+        CROSS JOIN LATERAL jsonb_array_elements(recording->'rows') row
+        WHERE (other.business,other.scope,other.owner_subject,other.item,other.site)=(b.business,b.scope,b.owner_subject,b.item,b.site)
+            AND other.week IN(b.week,b.week+7) AND row->>'assigneeId' IS NOT NULL);
+    END IF;
+    IF source NOT IN ('property-management','field-service') OR project_id IS NULL OR expected IS NULL THEN
+        RAISE EXCEPTION 'Choose a saved site project' USING ERRCODE='22023'; END IF;
+    PERFORM webos_files.require_app_project(source||'/1-json-1','read');
+    f:=webos_shifts.patrol_project(who,project_id,source||'/1-json-1',expected);
+    doc:=webos_shifts.patrol_doc(f);
+    IF source='property-management' THEN
+        RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',jsonb_build_array(book.book,r->>'id'),'label',r->>'name')
+            ORDER BY r->>'name',book.book),'[]')
+        FROM webos_helpdesk.repair_books(doc) book CROSS JOIN LATERAL jsonb_array_elements(doc#>(book.path||'properties'::text)) r
+        WHERE lower(r->>'name')=lower(b.site_name) AND coalesce((r->>'active')::boolean,true));
+    END IF;
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',jsonb_build_array(book.id,c->>'id',site->>'id'),
+        'label',concat_ws(' · ',coalesce(c->>'company',c->>'name',c->>'id'),coalesce(site->>'name',site->>'id')))
+        ORDER BY c->>'company',site->>'name'),'[]')
+    FROM webos_shifts.patrol_field_books(doc) book
+    CROSS JOIN LATERAL jsonb_array_elements(doc#>(book.path||'clients'::text)) c
+    CROSS JOIN LATERAL jsonb_array_elements(c->'properties') site
+    WHERE lower(book.site)=lower(b.site_name) AND NOT coalesce((c->>'archived')::boolean,false)
+        AND nullif(site->>'id','') IS NOT NULL);
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_start(target uuid,board_id uuid,version_no bigint,guard_slot text,
+    next_board_id uuid,next_version bigint,next_slot text,property_project uuid,property_expected text,
+    property_book_key text,property_key text,field_project uuid,field_expected text,field_branch_key text,client_key text,field_property_key text,
+    area text,site_instructions text,plan jsonb) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); b webos_shifts.staffing_board; incoming webos_shifts.staffing_board;
+    previous webos_shifts.patrol_run; initial jsonb; next_issue jsonb; g jsonb; r jsonb; gspan tstzrange; rspan tstzrange;
+    gperson text; rperson text; pr webos_files.current_app_project; fs webos_files.current_app_project;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=board_id;
+    IF b.id IS NULL OR b.owner_subject<>who OR NOT webos_business.owns(b.business,who) THEN
+        RAISE EXCEPTION 'The property and roster owner must configure the patrol' USING ERRCODE='42501'; END IF;
+    SELECT * INTO previous FROM webos_shifts.patrol_run WHERE id=target;
+    IF FOUND THEN
+        IF (previous.board,previous.roster_version,previous.guard_shift,previous.relief_board,previous.relief_version,
+            previous.relief_shift,previous.location,previous.instructions) IS DISTINCT FROM
+            (board_id,version_no,guard_slot,next_board_id,next_version,next_slot,btrim(area),btrim(site_instructions))
+            OR (previous.property_book,previous.property_id,previous.field_branch,previous.field_client,previous.field_property)
+               IS DISTINCT FROM (property_book_key,property_key,field_branch_key,client_key,field_property_key)
+            OR NOT EXISTS(SELECT FROM webos_exchange.revision_info WHERE revision=previous.property_source
+                          AND id=property_project AND token=property_expected)
+            OR NOT EXISTS(SELECT FROM webos_exchange.revision_info WHERE revision=previous.field_source
+                          AND id=field_project AND token=field_expected)
+            OR (SELECT jsonb_agg(jsonb_build_object('minutes',extract(epoch FROM (due_at-previous.starts))::integer/60,
+                        'checkpoint',checkpoint) ORDER BY ordinal) FROM webos_shifts.patrol_round WHERE patrol=target)
+               IS DISTINCT FROM (SELECT jsonb_agg(jsonb_build_object('minutes',x->'minutes','checkpoint',btrim(x->>'checkpoint'))
+                        ORDER BY n) FROM jsonb_array_elements(plan) WITH ORDINALITY e(x,n)) THEN
+            RAISE EXCEPTION 'The patrol reference already exists' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    IF area IS NULL OR site_instructions IS NULL OR length(btrim(area)) NOT BETWEEN 1 AND 200
+        OR length(btrim(site_instructions)) NOT BETWEEN 1 AND 2000 OR jsonb_typeof(plan) IS DISTINCT FROM 'array'
+        OR jsonb_array_length(plan) NOT BETWEEN 1 AND 40 THEN
+        RAISE EXCEPTION 'Enter the site instructions, area, and round times' USING ERRCODE='22023'; END IF;
+    SELECT * INTO incoming FROM webos_shifts.staffing_board WHERE id=next_board_id;
+    IF incoming.id IS NULL OR (incoming.business,incoming.scope,incoming.owner_subject,incoming.item,incoming.site,incoming.zone)
+       IS DISTINCT FROM (b.business,b.scope,b.owner_subject,b.item,b.site,b.zone) THEN
+        RAISE EXCEPTION 'Relief must be assigned to the same published site' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_shifts.staffing_live(b,NULL);
+    initial:=webos_shifts.staffing_published(b,NULL);
+    next_issue:=webos_shifts.staffing_published(incoming,NULL);
+    g:=webos_shifts.staffing_row(initial,guard_slot);
+    r:=webos_shifts.staffing_row(next_issue,next_slot);
+    IF (initial->>'revision')::bigint IS DISTINCT FROM version_no OR (next_issue->>'revision')::bigint IS DISTINCT FROM next_version
+        OR g->>'assigneeId' IS NULL OR r->>'assigneeId' IS NULL THEN
+        RAISE EXCEPTION 'Select the assigned shifts from the current publications' USING ERRCODE='WF409'; END IF;
+    gspan:=webos_shifts.staffing_span(g,b.zone);
+    rspan:=webos_shifts.staffing_span(r,b.zone);
+    SELECT p.worker INTO gperson FROM webos_shifts.staffing_person p WHERE (p.board,p.employee)=(b.id,g->>'assigneeId');
+    SELECT p.worker INTO rperson FROM webos_shifts.staffing_person p WHERE (p.board,p.employee)=(incoming.id,r->>'assigneeId');
+    IF gperson IS NULL OR rperson IS NULL OR gperson=rperson OR upper(gspan)>lower(rspan) THEN
+        RAISE EXCEPTION 'Select different workers with an outgoing and later relief shift' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM (SELECT x,lag((x->>'minutes')::integer) OVER (ORDER BY n) AS prior
+            FROM jsonb_array_elements(plan) WITH ORDINALITY e(x,n)) checked
+        WHERE length(btrim(x->>'checkpoint')) NOT BETWEEN 1 AND 160 OR x->>'checkpoint' IS NULL
+           OR (x->>'minutes')::integer IS NULL OR (x->>'minutes')::integer<=coalesce(prior,0)
+           OR lower(gspan)+make_interval(mins=>(x->>'minutes')::integer)>upper(gspan)) THEN
+        RAISE EXCEPTION 'Round deadlines must increase within the outgoing shift' USING ERRCODE='WF409'; END IF;
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(webos_shifts.patrol_options(b.id,'property-management',property_project,property_expected)) x
+        WHERE x->'id'=jsonb_build_array(property_book_key,property_key))
+        OR NOT EXISTS(SELECT FROM jsonb_array_elements(webos_shifts.patrol_options(b.id,'field-service',field_project,field_expected)) x
+        WHERE x->'id'=jsonb_build_array(field_branch_key,client_key,field_property_key)) THEN
+        RAISE EXCEPTION 'Choose the saved property and matching Field Service site' USING ERRCODE='WF409'; END IF;
+    pr:=webos_shifts.patrol_project(who,property_project,'property-management/1-json-1',property_expected);
+    fs:=webos_shifts.patrol_project(who,field_project,'field-service/1-json-1',field_expected);
+    INSERT INTO webos_shifts.patrol_run VALUES(
+        target,b.id,version_no,incoming.id,next_version,guard_slot,next_slot,gperson,rperson,btrim(area),btrim(site_instructions),
+        lower(gspan),upper(gspan),lower(rspan),webos_exchange.reference(who,pr.id,pr.ordinal),property_book_key,property_key,
+        webos_exchange.reference(who,fs.id,fs.ordinal),field_branch_key,client_key,field_property_key);
+    INSERT INTO webos_shifts.patrol_round
+    SELECT target,n,lower(gspan)+make_interval(mins=>(x->>'minutes')::integer),btrim(x->>'checkpoint')
+        FROM jsonb_array_elements(plan) WITH ORDINALITY e(x,n);
+    RETURN jsonb_build_object('id',target);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'There is already a patrol recorded for the outgoing shift' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_access(patrol_id uuid,who text,required_role text DEFAULT NULL)
+RETURNS webos_shifts.patrol_run LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE p webos_shifts.patrol_run; b webos_shifts.staffing_board; role_name text;
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    SELECT * INTO p FROM webos_shifts.patrol_run WHERE id=patrol_id;
+    SELECT * INTO b FROM webos_shifts.staffing_board WHERE id=p.board;
+    role_name:=webos_shifts.patrol_role(p,b,who);
+    IF role_name IS NULL OR (required_role IS NOT NULL AND role_name<>required_role) THEN
+        RAISE EXCEPTION 'Patrol log unavailable for this role' USING ERRCODE='42501'; END IF;
+    RETURN p;
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_observe(patrol_id uuid,round_no integer,nonce uuid,local_at timestamp,note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_shifts.patrol_run; prior webos_shifts.patrol_observation;
+    zone_name text; observed timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_shifts.patrol_access(patrol_id,who,'guard');
+    SELECT zone INTO STRICT zone_name FROM webos_shifts.staffing_board WHERE id=p.board;
+    observed:=local_at AT TIME ZONE zone_name;
+    SELECT * INTO prior FROM webos_shifts.patrol_observation o WHERE (o.patrol,o.round_no)=(p.id,patrol_observe.round_no);
+    IF FOUND THEN
+        IF (prior.actor,prior.observed_at,prior.note) IS DISTINCT FROM (who,observed,btrim(note)) THEN
+            RAISE EXCEPTION 'That round already has a signed observation' USING ERRCODE='WF409'; END IF;
+    ELSE
+        IF EXISTS(SELECT FROM webos_shifts.patrol_handover WHERE patrol=p.id) THEN
+            RAISE EXCEPTION 'The signed handover has closed this patrol' USING ERRCODE='WF409'; END IF;
+        IF observed IS NULL OR (observed AT TIME ZONE zone_name) IS DISTINCT FROM local_at
+            OR observed<p.starts OR observed>least(p.ends,clock_timestamp())
+            OR NOT EXISTS(SELECT FROM webos_shifts.patrol_round r WHERE (r.patrol,r.ordinal)=(p.id,round_no)) THEN
+            RAISE EXCEPTION 'Enter a real local observation time during the assigned shift' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_shifts.patrol_observation(patrol,round_no,nonce,actor,observed_at,note)
+            VALUES(p.id,round_no,nonce,who,observed,btrim(note)) RETURNING * INTO prior;
+    END IF;
+    RETURN jsonb_build_object('id',prior.nonce,'observedAt',prior.observed_at,'filedAt',prior.filed_at);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'That observation reference already exists' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_defect_receipt(d webos_shifts.patrol_defect) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id',d.id,'number',d.number,'title',d.title,'detail',d.detail,
+        'round',d.round_no,'filedAt',d.filed_at,'propertyRevision',pr.token,'fieldRevision',fs.token)
+    FROM webos_exchange.revision_info pr,webos_exchange.revision_info fs
+    WHERE (pr.revision,fs.revision)=(d.property_revision,d.field_revision)
+$$;
+
+CREATE FUNCTION webos_shifts.patrol_add_defect(patrol_id uuid,round_no integer,nonce uuid,title text,detail text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_shifts.patrol_run; b webos_shifts.staffing_board;
+    prior webos_shifts.patrol_defect; pr webos_files.current_app_project; fs webos_files.current_app_project;
+    property_doc jsonb; field_doc jsonb; property_path text[]; field_path text[];
+    order_number bigint; field_number bigint; property_ref bigint; field_ref bigint;
+    stamp timestamptz; iso text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_shifts.patrol_access(patrol_id,who,'guard');
+    SELECT * INTO prior FROM webos_shifts.patrol_defect d WHERE d.id=nonce;
+    IF NOT FOUND THEN
+        SELECT * INTO prior FROM webos_shifts.patrol_defect d
+        WHERE (d.patrol,d.round_no,d.title_key)=(p.id,round_no,lower(btrim(title)));
+    END IF;
+    IF FOUND THEN
+        IF (prior.patrol,prior.round_no,prior.actor,prior.title,prior.detail)
+            IS DISTINCT FROM (p.id,round_no,who,btrim(title),btrim(detail)) THEN
+            RAISE EXCEPTION 'That defect reference already exists' USING ERRCODE='WF409'; END IF;
+        RETURN webos_shifts.patrol_defect_receipt(prior);
+    END IF;
+    IF EXISTS(SELECT FROM webos_shifts.patrol_handover WHERE patrol=p.id)
+        OR NOT EXISTS(SELECT FROM webos_shifts.patrol_observation o WHERE (o.patrol,o.round_no)=(p.id,round_no)) THEN
+        RAISE EXCEPTION 'Report a defect from a completed round before signing handover' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=p.board;
+    pr:=webos_shifts.patrol_project(b.owner_subject,
+        (SELECT item FROM webos_exchange.file_revision WHERE revision=p.property_source),'property-management/1-json-1');
+    fs:=webos_shifts.patrol_project(b.owner_subject,
+        (SELECT item FROM webos_exchange.file_revision WHERE revision=p.field_source),'field-service/1-json-1');
+    property_doc:=webos_shifts.patrol_doc(pr);
+    field_doc:=webos_shifts.patrol_doc(fs);
+    SELECT path INTO property_path FROM webos_helpdesk.repair_books(property_doc) WHERE book=p.property_book;
+    SELECT path INTO field_path FROM webos_shifts.patrol_field_books(field_doc) WHERE id=p.field_branch AND lower(site)=lower(b.site_name);
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(property_doc#>(property_path||'properties'::text)) x
+        WHERE x->>'id'=p.property_id AND lower(x->>'name')=lower(b.site_name) AND coalesce((x->>'active')::boolean,true))
+       OR NOT EXISTS(SELECT FROM jsonb_array_elements(field_doc#>(field_path||'clients'::text)) c
+        CROSS JOIN LATERAL jsonb_array_elements(c->'properties') x WHERE (c->>'id',x->>'id')=(p.field_client,p.field_property)
+        AND NOT coalesce((c->>'archived')::boolean,false)) THEN
+        RAISE EXCEPTION 'The patrol site no longer matches the current Property Management and Field Service projects' USING ERRCODE='WF409'; END IF;
+    property_path:=property_path||'workOrders'::text;
+    field_path:=field_path||'jobs'::text;
+    SELECT coalesce(max((x->>'number')::bigint),0)+1 INTO order_number
+        FROM jsonb_array_elements(property_doc#>property_path) x WHERE x->>'number' ~ '^[0-9]{1,15}$';
+    SELECT coalesce(max((x->>'number')::bigint),0)+1 INTO field_number
+        FROM jsonb_array_elements(field_doc#>field_path) x WHERE x->>'number' ~ '^[0-9]{1,15}$';
+    stamp:=clock_timestamp();
+    iso:=to_char(stamp AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+    property_doc:=jsonb_set(property_doc,property_path,coalesce(property_doc#>property_path,'[]')||jsonb_build_array(jsonb_build_object(
+        'id',nonce,'number',order_number,'title',btrim(title),'description',p.location||E'\n'||btrim(detail),'status','new',
+        'propertyId',p.property_id,'unitId',NULL,'priority','normal','entry','call','items','[]'::jsonb,
+        'createdAt',iso,'updatedAt',iso,'patrolRun',p.id,'fieldJob',nonce)));
+    field_doc:=jsonb_set(field_doc,field_path,(field_doc#>field_path)||jsonb_build_array(jsonb_build_object(
+        'id',nonce,'number',field_number,'title',btrim(title),'instructions',p.location||E'\n'||btrim(detail),
+        'clientId',p.field_client,'propertyId',p.field_property,'schedule',jsonb_build_object('start',NULL,'repeat','none'),
+        'assignees','[]'::jsonb,'items','[]'::jsonb,'visits','[]'::jsonb,'archived',false,'billing','on_completion',
+        'createdAt',iso,'updatedAt',iso,'patrolWorkOrder',nonce)));
+    property_ref:=webos_helpdesk.relief_store_edition(pr,property_doc,who,stamp,33554432);
+    field_ref:=webos_helpdesk.relief_store_edition(fs,field_doc,who,stamp,134217728);
+    INSERT INTO webos_shifts.patrol_defect(id,patrol,round_no,actor,title,detail,property_revision,field_revision,number)
+        VALUES(nonce,p.id,round_no,who,btrim(title),btrim(detail),property_ref,field_ref,order_number) RETURNING * INTO prior;
+    RETURN webos_shifts.patrol_defect_receipt(prior);
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_sign_handover(patrol_id uuid,nonce uuid,note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_shifts.patrol_run; h webos_shifts.patrol_handover;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_shifts.patrol_access(patrol_id,who,'guard');
+    SELECT * INTO h FROM webos_shifts.patrol_handover WHERE patrol=p.id;
+    IF FOUND THEN
+        IF (h.actor,h.note) IS DISTINCT FROM (who,btrim(note)) THEN
+            RAISE EXCEPTION 'The handover is already signed' USING ERRCODE='WF409'; END IF;
+    ELSE
+        IF clock_timestamp()<p.ends THEN
+            RAISE EXCEPTION 'Finish the outgoing shift before signing the handover' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_shifts.patrol_handover(patrol,id,actor,note) VALUES(p.id,nonce,who,btrim(note)) RETURNING * INTO h;
+    END IF;
+    RETURN jsonb_build_object('id',h.id,'signedAt',h.signed_at);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'That handover reference already exists' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_accept_handover(patrol_id uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_shifts.patrol_run; a webos_shifts.patrol_acceptance;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_shifts.patrol_access(patrol_id,who,'relief');
+    IF clock_timestamp()<p.relief_starts OR NOT EXISTS(SELECT FROM webos_shifts.patrol_handover WHERE patrol=p.id) THEN
+        RAISE EXCEPTION 'The signed handover becomes available when the relief shift starts' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_shifts.patrol_acceptance(patrol,actor) VALUES(p.id,who) ON CONFLICT DO NOTHING;
+    SELECT * INTO STRICT a FROM webos_shifts.patrol_acceptance WHERE patrol=p.id;
+    RETURN jsonb_build_object('acceptedAt',a.accepted_at);
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_round_state(due timestamptz,observed timestamptz) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN observed<=due THEN 'On time' WHEN observed>due THEN 'Late'
+                WHEN due<=statement_timestamp() THEN 'Missed' ELSE 'Due' END
+$$;
+
+CREATE FUNCTION webos_shifts.patrol_approve(patrol_id uuid,nonce uuid,note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_shifts.patrol_run; b webos_shifts.staffing_board;
+    h webos_shifts.patrol_handover; a webos_shifts.patrol_acceptance; prior webos_shifts.patrol_report;
+    download_name text; content bytea; envelope uuid; stamp timestamptz; guard_name text; relief_name text; supervisor_name text;
+    origin_key text:='patrol-report/'||patrol_id;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_shifts.patrol_access(patrol_id,who,'supervisor');
+    SELECT * INTO prior FROM webos_shifts.patrol_report WHERE patrol=p.id;
+    IF FOUND THEN
+        IF (prior.approver,prior.note) IS DISTINCT FROM (who,btrim(note)) THEN
+            RAISE EXCEPTION 'The patrol already has an approved report' USING ERRCODE='WF409'; END IF;
+        RETURN webos_exchange.receipt(prior.offer);
+    END IF;
+    SELECT * INTO a FROM webos_shifts.patrol_acceptance WHERE patrol=p.id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'The relief guard must accept the handover first' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO STRICT h FROM webos_shifts.patrol_handover WHERE patrol=p.id;
+    SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=p.board;
+    PERFORM FROM webos_identity.account WHERE subject=b.owner_subject AND NOT disabled FOR SHARE;
+    IF NOT FOUND OR NOT webos_business.owns(b.business,b.owner_subject) THEN
+        RAISE EXCEPTION 'The property owner account is unavailable' USING ERRCODE='42501'; END IF;
+    SELECT username INTO STRICT guard_name FROM webos_identity.account WHERE subject=p.guard;
+    SELECT username INTO STRICT relief_name FROM webos_identity.account WHERE subject=p.relief;
+    SELECT username INTO STRICT supervisor_name FROM webos_identity.account WHERE subject=who;
+    stamp:=clock_timestamp();
+    download_name:='Patrol report '||(p.starts AT TIME ZONE b.zone)::date||' '||left(p.id::text,8)||'.csv';
+    WITH rows AS (
+        SELECT 0 AS group_no,1 AS position,ARRAY['Record','Name','State','Due or scheduled local',
+            'Observed or signed local','Detail','Property revision','Field Service revision','Actor'] AS cells
+        UNION ALL SELECT 1,1,ARRAY['Patrol',b.site_name,'Approved',
+            to_char(p.starts AT TIME ZONE b.zone,'YYYY-MM-DD HH24:MI')||' to '||to_char(p.ends AT TIME ZONE b.zone,'YYYY-MM-DD HH24:MI'),
+            NULL,p.location||' · '||b.zone||' · '||p.instructions||' · Roster '||p.roster_version||' / relief roster '||p.relief_version,
+            NULL,NULL,guard_name]
+        UNION ALL SELECT 2,r.ordinal,ARRAY['Round',r.checkpoint,webos_shifts.patrol_round_state(r.due_at,o.observed_at),
+            to_char(r.due_at AT TIME ZONE b.zone,'YYYY-MM-DD HH24:MI'),to_char(o.observed_at AT TIME ZONE b.zone,'YYYY-MM-DD HH24:MI'),
+            o.note,NULL,NULL,CASE WHEN o.observed_at IS NOT NULL THEN guard_name END]
+            FROM webos_shifts.patrol_round r LEFT JOIN webos_shifts.patrol_observation o
+            ON (o.patrol,o.round_no)=(r.patrol,r.ordinal) WHERE r.patrol=p.id
+        UNION ALL SELECT 3,row_number() OVER (ORDER BY d.round_no,d.filed_at,d.id),ARRAY['Defect',d.title,'Open when reported',NULL,
+            to_char(d.filed_at AT TIME ZONE b.zone,'YYYY-MM-DD HH24:MI'),'Work order #'||d.number||' · '||d.detail,
+            pr.token,fs.token,guard_name]
+            FROM webos_shifts.patrol_defect d JOIN webos_exchange.revision_info pr ON pr.revision=d.property_revision
+            JOIN webos_exchange.revision_info fs ON fs.revision=d.field_revision WHERE d.patrol=p.id
+        UNION ALL SELECT 4,1,ARRAY['Handover',p.location,'Signed',NULL,to_char(h.signed_at AT TIME ZONE b.zone,'YYYY-MM-DD HH24:MI'),
+            h.note,NULL,NULL,guard_name]
+        UNION ALL SELECT 4,2,ARRAY['Relief',p.location,'Accepted',to_char(p.relief_starts AT TIME ZONE b.zone,'YYYY-MM-DD HH24:MI'),
+            to_char(a.accepted_at AT TIME ZONE b.zone,'YYYY-MM-DD HH24:MI'),NULL,NULL,NULL,relief_name]
+        UNION ALL SELECT 5,1,ARRAY['Approval',b.site_name,'Approved',NULL,to_char(stamp AT TIME ZONE b.zone,'YYYY-MM-DD HH24:MI'),
+            btrim(note),NULL,NULL,supervisor_name]
+    )
+    SELECT convert_to(string_agg(line.value,E'\r\n' ORDER BY rows.group_no,rows.position)||E'\r\n','UTF8') INTO content
+    FROM rows CROSS JOIN LATERAL (
+        SELECT string_agg(webos_property.vacant_csv_cell(value),',' ORDER BY n) AS value
+        FROM unnest(rows.cells) WITH ORDINALITY c(value,n)
+    ) line;
+    INSERT INTO webos_files.content(bytes) VALUES(content) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_exchange.original VALUES(p.property_source,origin_key,encode(sha256(content),'hex'));
+    INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+        VALUES('patrol',who,b.owner_subject,nonce,p.property_source,left('Approved patrol · '||b.site_name,160))
+        RETURNING id INTO envelope;
+    INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key)
+        VALUES(envelope,1,download_name,p.property_source,origin_key);
+    INSERT INTO webos_shifts.patrol_report(patrol,id,approver,note,offer,approved_at)
+        VALUES(p.id,nonce,who,btrim(note),envelope,stamp);
+    RETURN webos_exchange.receipt(envelope);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'That approval reference already exists' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_receive(patrol_id uuid,folder text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_shifts.patrol_run; envelope uuid; report jsonb;
+BEGIN
+    p:=webos_shifts.patrol_access(patrol_id,who,'owner');
+    SELECT offer INTO envelope FROM webos_shifts.patrol_report WHERE patrol=p.id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'The patrol report has not been approved' USING ERRCODE='WF409'; END IF;
+    report:=webos_exchange.receipt(envelope);
+    RETURN webos_exchange.receive('patrol',envelope,report->>'manifestSHA256',folder);
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    PERFORM webos_shifts.admit(who);
+    RETURN jsonb_build_object('boards',(
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'site',b.site_name,'business',t.name,'week',b.week,'zone',b.zone)
+            ORDER BY b.week DESC,b.site_name),'[]')
+        FROM webos_shifts.staffing_board b JOIN webos_teams.business t ON t.id=b.business
+        WHERE b.owner_subject=who AND webos_business.owns(b.business,who)),
+        'patrols',(
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',p.id,'site',b.site_name,'location',p.location,'business',t.name,
+            'starts',p.starts,'ends',p.ends,'zone',b.zone,'role',webos_shifts.patrol_role(p,b,who)) ORDER BY p.starts DESC),'[]')
+        FROM webos_shifts.patrol_run p JOIN webos_shifts.staffing_board b ON b.id=p.board
+        JOIN webos_teams.business t ON t.id=b.business WHERE webos_shifts.patrol_role(p,b,who) IS NOT NULL));
+END $$;
+
+CREATE FUNCTION webos_shifts.patrol_open(patrol_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); p webos_shifts.patrol_run; b webos_shifts.staffing_board;
+    incoming webos_shifts.staffing_board; role_name text; guard_name text; relief_name text; h webos_shifts.patrol_handover;
+    accepted_at timestamptz; report webos_shifts.patrol_report;
+BEGIN
+    p:=webos_shifts.patrol_access(patrol_id,who);
+    SELECT * INTO STRICT b FROM webos_shifts.staffing_board WHERE id=p.board;
+    SELECT * INTO STRICT incoming FROM webos_shifts.staffing_board WHERE id=p.relief_board;
+    role_name:=webos_shifts.patrol_role(p,b,who);
+    guard_name:=webos_shifts.staffing_row(webos_shifts.staffing_published(b,p.roster_version),p.guard_shift)->>'employee';
+    relief_name:=webos_shifts.staffing_row(webos_shifts.staffing_published(incoming,p.relief_version),p.relief_shift)->>'employee';
+    SELECT * INTO h FROM webos_shifts.patrol_handover WHERE patrol=p.id;
+    SELECT a.accepted_at INTO accepted_at FROM webos_shifts.patrol_acceptance a WHERE a.patrol=p.id;
+    SELECT * INTO report FROM webos_shifts.patrol_report WHERE patrol=p.id;
+    RETURN jsonb_build_object('id',p.id,'site',b.site_name,'zone',b.zone,'role',role_name,'location',p.location,'instructions',p.instructions,
+        'starts',p.starts,'ends',p.ends,'reliefStarts',p.relief_starts,'guard',guard_name,'relief',relief_name,
+        'canSign',p.ends<=statement_timestamp() AND h.patrol IS NULL,'handoverAt',h.signed_at,'note',h.note,
+        'canAccept',p.relief_starts<=statement_timestamp() AND h.patrol IS NOT NULL AND accepted_at IS NULL,'acceptedAt',accepted_at,
+        'approvedAt',report.approved_at,'approvalNote',report.note,
+        'report',CASE WHEN role_name='owner' AND report.offer IS NOT NULL THEN webos_exchange.receipt(report.offer) END,
+        'rounds',(
+            SELECT coalesce(jsonb_agg(jsonb_build_object('number',r.ordinal,'checkpoint',r.checkpoint,
+                'due',r.due_at,'observed',o.observed_at,'filedAt',o.filed_at,'note',o.note,
+                'state',webos_shifts.patrol_round_state(r.due_at,o.observed_at)) ORDER BY r.ordinal),'[]')
+            FROM webos_shifts.patrol_round r LEFT JOIN webos_shifts.patrol_observation o
+            ON (o.patrol,o.round_no)=(r.patrol,r.ordinal)
+            WHERE r.patrol=p.id AND (role_name<>'relief' OR h.patrol IS NOT NULL)),
+        'defects',(
+            SELECT coalesce(jsonb_agg(webos_shifts.patrol_defect_receipt(d) ORDER BY d.round_no,d.filed_at,d.id),'[]')
+            FROM webos_shifts.patrol_defect d WHERE d.patrol=p.id AND (role_name<>'relief' OR h.patrol IS NOT NULL)));
+END $$;
+
+REVOKE ALL ON FUNCTION webos_shifts.patrol_role(webos_shifts.patrol_run,webos_shifts.staffing_board,text),
+    webos_shifts.patrol_project(text,uuid,text,text),webos_shifts.patrol_doc(webos_files.current_app_project),
+    webos_shifts.patrol_field_books(jsonb),webos_shifts.patrol_access(uuid,text,text),
+    webos_shifts.patrol_defect_receipt(webos_shifts.patrol_defect),webos_shifts.patrol_round_state(timestamptz,timestamptz)
+FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_shifts.patrol_options(uuid,text,uuid,text),
+    webos_shifts.patrol_start(uuid,uuid,bigint,text,uuid,bigint,text,uuid,text,text,text,uuid,text,text,text,text,text,text,jsonb),
+    webos_shifts.patrol_list(),webos_shifts.patrol_open(uuid),webos_shifts.patrol_observe(uuid,integer,uuid,timestamp,text),
+    webos_shifts.patrol_add_defect(uuid,integer,uuid,text,text),webos_shifts.patrol_sign_handover(uuid,uuid,text),
+    webos_shifts.patrol_accept_handover(uuid),webos_shifts.patrol_approve(uuid,uuid,text),webos_shifts.patrol_receive(uuid,text[])
+FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_shifts.patrol_options(uuid,text,uuid,text),
+    webos_shifts.patrol_start(uuid,uuid,bigint,text,uuid,bigint,text,uuid,text,text,text,uuid,text,text,text,text,text,text,jsonb),
+    webos_shifts.patrol_list(),webos_shifts.patrol_open(uuid),webos_shifts.patrol_observe(uuid,integer,uuid,timestamp,text),
+    webos_shifts.patrol_add_defect(uuid,integer,uuid,text,text),webos_shifts.patrol_sign_handover(uuid,uuid,text),
+    webos_shifts.patrol_accept_handover(uuid),webos_shifts.patrol_approve(uuid,uuid,text),webos_shifts.patrol_receive(uuid,text[])
+TO :"files_role";
+
+COMMIT;
